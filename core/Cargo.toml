@@ -1,6 +1,6 @@
 [package]
 name = "perforator-core"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 [lib]
 name = "perforator_core"
@@ -24,7 +24,8 @@ subtle = "2"
 socket2 = "0.5"
 getifs = "0.8"
 igd-next = { version = "0.17", default-features = false }
-tempfile = "3"
+tempfile = "3.27"
+fs2 = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "fs", "macros", "sync"] }
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

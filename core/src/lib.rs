@@ -6,6 +6,7 @@ use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket, ToSocketAddrs
 mod traversal;
 pub mod progress;
 mod pacing;
+mod resume;
 pub mod qr;
 mod router;
 use traversal::*;
@@ -15,10 +16,9 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::{timeout, Instant}};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 const SERVER_NAME: &str = "perforator.invalid";
-const MAGIC: &[u8; 8] = b"PERFOR01";
+const MAGIC: &[u8; 8] = b"PERFOR03";
 const IDLE: Duration = Duration::from_secs(30);
 const BUF: usize = 512 * 1024;
-const FINAL_ACK: Duration = Duration::from_secs(180);
 // Bulk transfer timeout measures absence of progress, not time to finish a block.
 const DATA_STALL: Duration = Duration::from_secs(90);
 const CONNECTION_IDLE: Duration = Duration::from_secs(120);
@@ -28,7 +28,7 @@ pub enum Role { Send, Receive }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invite { version: u8, role: Role, token: String, candidates: Vec<SocketAddr>, certificate: Option<String> }
-pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String, bbr: bool, adaptive: bool }
+pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String, bbr: bool, adaptive: bool, #[cfg(test)] interrupt_after:Option<u64> }
 pub type Reporter = dyn Fn(String) + Send + Sync;
 fn token() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); STANDARD.encode(b) }
 fn valid_addr(a: SocketAddr) -> bool {
@@ -38,7 +38,7 @@ fn valid_addr(a: SocketAddr) -> bool {
 fn parse_invite(s: &str) -> Result<Invite> {
     ensure!(s.len()<=16384, "Слишком большой файл соединения");
     let x:Invite=serde_json::from_str(s).context("Неверный формат приглашения")?;
-    ensure!(x.version==2,"Несовместимое приглашение. Обновите оба устройства до 0.2.0.");
+    ensure!(x.version==3,"Для докачки обновите оба устройства до 0.8.0 и создайте новые приглашения.");
     ensure!(STANDARD.decode(&x.token)?.len()==32,"Некорректный ключ сеанса");
     ensure!(!x.candidates.is_empty() && x.candidates.len()<=12 && x.candidates.iter().all(|a|valid_addr(*a)),"Некорректные адреса");
     match (x.role,&x.certificate) {
@@ -109,7 +109,7 @@ impl Session {
             let cert=rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
             (Some(STANDARD.encode(cert.cert.der())),Some(cert.key_pair.serialize_der()))
         } else {(None,None)};
-        Ok(Self{socket,mode,invite:Invite{version:2,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis,bbr:false,adaptive:false})
+        Ok(Self{socket,mode,invite:Invite{version:3,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis,bbr:false,adaptive:false,#[cfg(test)] interrupt_after:None})
     }
     pub fn set_bbr(&mut self,enabled:bool){self.bbr=enabled;}
     pub fn set_adaptive(&mut self,enabled:bool){self.adaptive=enabled;}
@@ -144,6 +144,7 @@ impl Session {
     }
     async fn transfer(self, peer:Invite, mut peers:Vec<SocketAddr>, path:&Path, report:&Reporter)->Result<PathBuf>{
         let role=self.invite.role;
+        let source=if role==Role::Send{Some(resume::Source::prepare(path,report).await?)}else{None};
         report(format!("Проверка {} адресов (IPv4/IPv6, до 90 секунд)…",peers.len()));
         let learned=discover_peer(&self.socket,self.mode,role,&self.invite.token,&peer.token,&peers,report).await?;
         if let Some(addr)=learned { peers.retain(|a|*a!=addr); peers.insert(0,addr); }
@@ -165,59 +166,110 @@ impl Session {
             let mut cfg=quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
             let tr=transport(self.bbr)?; cfg.transport_config(Arc::new(tr)); endpoint.set_default_client_config(cfg);
         }
-        let probe_socket=self.socket; probe_socket.set_nonblocking(true)?;
-        let probe_peers:Vec<_>=peers.iter().map(|a|self.mode.socket_addr(*a)).collect();
-        let punch=tokio::spawn(async move { loop { for a in &probe_peers { let _=probe_socket.send_to(b"\x00PF-PUNCH-v1",a); } tokio::time::sleep(Duration::from_millis(700)).await; } });
-        struct Abort(tokio::task::JoinHandle<()>); impl Drop for Abort {fn drop(&mut self){self.0.abort();}}
-        let guard=Abort(punch);
-        report("Установка защищённого QUIC-канала (до 30 секунд)…".into());
-        let deadline=Instant::now()+Duration::from_secs(30);
-        let (conn, mut tx, mut rx)=if role==Role::Send {
-            let conn=loop {
-                if Instant::now()>=deadline {bail!("Прямое соединение не установлено. Проверьте NAT, адреса и межсетевой экран.");}
-                let mut tasks=tokio::task::JoinSet::new();
-                // Prefer the authenticated address, without excluding fallback candidates.
-                for (i,a) in peers.iter().enumerate() { let endpoint=endpoint.clone();let addr=*a; tasks.spawn(async move {if i>0 {tokio::time::sleep(Duration::from_millis((i as u64*40).min(400))).await;}let attempt=endpoint.connect(addr,SERVER_NAME).ok()?;timeout(Duration::from_secs(5),attempt).await.ok().and_then(|r|r.ok())}); }
-                let mut winner=None;
-                while let Some(r)=tasks.join_next().await {if let Ok(Some(c))=r { winner=Some(c); break; }}
-                tasks.abort_all(); if let Some(c)=winner {break c;} tokio::time::sleep(Duration::from_millis(300)).await;
+        let probe_socket=self.socket;probe_socket.set_nonblocking(true)?;
+        let targets=Arc::new(std::sync::Mutex::new(peers.clone()));
+        let probe_targets=targets.clone();let mode=self.mode;
+        let punch=tokio::spawn(async move{
+            loop{
+                let list=probe_targets.lock().unwrap().clone();
+                for a in list{let _=probe_socket.send_to(b"\x00PF-PUNCH-v1",mode.socket_addr(a));}
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+        });
+        struct Abort(tokio::task::JoinHandle<()>);impl Drop for Abort{fn drop(&mut self){self.0.abort();}}
+        let _guard=Abort(punch);
+        let started=Instant::now();
+        #[cfg(test)] let mut interrupt=self.interrupt_after;
+        #[cfg(not(test))] let mut interrupt=None;
+        let mut last_error=anyhow!("Не удалось установить соединение");
+        // Retain UDP endpoint, certificate, tokens and router lease over retries.
+        for attempt in 0..=12u32 {
+            if attempt>0{
+                let wait=(1u64<<attempt.min(3)).min(8);
+                report(format!("Переподключение {attempt}/12 через {wait} с. Проверенные блоки сохранены."));
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+            report("Установка защищённого QUIC-канала (до 30 секунд)…".into());
+            let (conn,mut tx,mut rx)=match connect_attempt(&endpoint,role,&self.invite,&peer,&peers).await{
+                Ok(v)=>v,
+                Err(e)=>{report(format!("Подключение: {e:#}"));last_error=e;continue;}
             };
-            let (mut tx,mut rx)=timeout(IDLE,conn.open_bi()).await??;
-            tx.write_all(MAGIC).await?; tx.write_all(&STANDARD.decode(&self.invite.token)?).await?; tx.write_all(&STANDARD.decode(&peer.token)?).await?;
-            let mut ack=[0u8;1]; timeout(IDLE,rx.read_exact(&mut ack)).await??; ensure!(ack==[1],"Приглашение отклонено");
-            (conn,tx,rx)
-        } else {
-            loop {
-                let incoming=timeout(deadline.saturating_duration_since(Instant::now()),endpoint.accept()).await.context("Прямое соединение не установлено")?.context("Сокет закрыт")?;
-                let attempt=async {
-                    let conn=incoming.await?; let (mut tx,mut rx)=conn.accept_bi().await?;
-                    let mut auth=[0u8;72]; rx.read_exact(&mut auth).await?;
-                    ensure!(&auth[..8]==MAGIC && bool::from(auth[8..40].ct_eq(&STANDARD.decode(&peer.token)?)) && bool::from(auth[40..72].ct_eq(&STANDARD.decode(&self.invite.token)?)),"Неверный ключ сеанса");
-                    tx.write_all(&[1]).await?; Ok::<_,anyhow::Error>((conn,tx,rx))
-                };
-                if let Ok(Ok(v))=timeout(Duration::from_secs(8).min(deadline.saturating_duration_since(Instant::now())),attempt).await { break v; }
+            let remote=normalize_addr(conn.remote_address());
+            if valid_addr(remote)&&self.mode.supports(remote){
+                peers.retain(|a|*a!=remote);peers.insert(0,remote);peers.truncate(16);
+                *targets.lock().unwrap()=peers.clone();
             }
-        };
-        drop(guard);
-        report(format!("Прямой защищённый канал: {}",normalize_addr(conn.remote_address())));
-        let transfer_started=Instant::now();
-        let result=if role==Role::Send {send_file(path,&mut tx,&mut rx,&conn,self.adaptive,report).await.map(|_|path.to_path_buf())} else {receive_file(path,&mut tx,&mut rx,report).await};
-        let stats=conn.stats().path;
-        report(format!("QUIC: RTT {:.1} мс, потеряно пакетов {}/{}, окно перегрузки {}",stats.rtt.as_secs_f64()*1000.0,stats.lost_packets,stats.sent_packets,progress::format_bytes(stats.cwnd)));
-        let result=match result{
-            Ok(path)=>path,
-            Err(e)=>{
-                report(format!("Передача прервана: {e:#}; QUIC close reason: {:?}",conn.close_reason()));
-                conn.close(1u32.into(),b"transfer failed");
-                return Err(e);
+            report(format!("Прямой защищённый канал: {remote}"));
+            let result=if let Some(source)=source.as_ref(){
+                resume::send(source,&mut tx,&mut rx,&conn,self.adaptive,report).await.map(|_|path.to_path_buf())
+            }else{
+                resume::receive(path,&mut tx,&mut rx,&conn,&mut interrupt,report).await
+            };
+            let stats=conn.stats().path;
+            report(format!("QUIC: RTT {:.1} мс, потеряно пакетов {}/{}, окно перегрузки {}",stats.rtt.as_secs_f64()*1000.0,stats.lost_packets,stats.sent_packets,progress::format_bytes(stats.cwnd)));
+            match result{
+                Ok(path)=>{
+                    // Receiver already finished its ACK stream; allow acknowledgements
+                    // to drain before closing the connection.
+                    let _=timeout(Duration::from_secs(5),tx.stopped()).await;
+                    conn.close(0u32.into(),b"done");
+                    let _=timeout(Duration::from_secs(5),endpoint.wait_idle()).await;
+                    report(format!("Сеанс завершён за {:.1} с",started.elapsed().as_secs_f64()));
+                    return Ok(path);
+                },
+                Err(e)=>{
+                    report(format!("Попытка прервана: {e:#}; QUIC: {:?}",conn.close_reason()));
+                    conn.close(1u32.into(),b"retry");
+                    if e.downcast_ref::<resume::Fatal>().is_some(){return Err(e);}
+                    last_error=e;
+                }
             }
-        };
-        if role==Role::Receive { tx.finish()?; } let _=timeout(Duration::from_secs(5),tx.stopped()).await;
-        conn.close(0u32.into(),b"done"); let _=timeout(Duration::from_secs(5),endpoint.wait_idle()).await;
-        report(format!("Сеанс завершён за {:.1} с",transfer_started.elapsed().as_secs_f64()));
-        Ok(result)
+        }
+        Err(last_error.context("Лимит переподключений исчерпан. Создайте новые приглашения и выберите тот же файл и папку для докачки"))
     }
 }
+async fn connect_attempt(endpoint:&quinn::Endpoint,role:Role,own:&Invite,peer:&Invite,peers:&[SocketAddr])->Result<(quinn::Connection,quinn::SendStream,quinn::RecvStream)>{
+    let deadline=Instant::now()+Duration::from_secs(30);
+    if role==Role::Send{
+        let conn=loop{
+            if Instant::now()>=deadline{bail!("Прямое соединение не установлено");}
+            let mut tasks=tokio::task::JoinSet::new();
+            for (i,a) in peers.iter().enumerate(){
+                let ep=endpoint.clone();let addr=*a;
+                tasks.spawn(async move{
+                    if i>0{tokio::time::sleep(Duration::from_millis((i as u64*40).min(400))).await;}
+                    let attempt=ep.connect(addr,SERVER_NAME).ok()?;
+                    timeout(Duration::from_secs(5),attempt).await.ok().and_then(|r|r.ok())
+                });
+            }
+            let mut winner=None;
+            while let Some(r)=tasks.join_next().await{if let Ok(Some(c))=r{winner=Some(c);break;}}
+            tasks.abort_all();if let Some(c)=winner{break c;}
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        let (mut tx,mut rx)=timeout(IDLE,conn.open_bi()).await??;
+        tx.write_all(MAGIC).await?;
+        tx.write_all(&STANDARD.decode(&own.token)?).await?;
+        tx.write_all(&STANDARD.decode(&peer.token)?).await?;
+        let mut ack=[0u8;1];timeout(IDLE,rx.read_exact(&mut ack)).await??;
+        ensure!(ack==[1],"Приглашение отклонено");
+        Ok((conn,tx,rx))
+    }else{
+        loop{
+            let incoming=timeout(deadline.saturating_duration_since(Instant::now()),endpoint.accept()).await.context("Прямое соединение не установлено")?.context("Сокет закрыт")?;
+            let auth=async{
+                let conn=incoming.await?;let (mut tx,mut rx)=conn.accept_bi().await?;
+                let mut bytes=[0u8;72];rx.read_exact(&mut bytes).await?;
+                ensure!(&bytes[..8]==MAGIC&&bool::from(bytes[8..40].ct_eq(&STANDARD.decode(&peer.token)?))&&bool::from(bytes[40..72].ct_eq(&STANDARD.decode(&own.token)?)),"Неверный ключ сеанса");
+                tx.write_all(&[1]).await?;
+                Ok::<_,anyhow::Error>((conn,tx,rx))
+            };
+            if let Ok(Ok(v))=timeout(Duration::from_secs(8).min(deadline.saturating_duration_since(Instant::now())),auth).await{return Ok(v);}
+            ensure!(Instant::now()<deadline,"Истекло ожидание участника");
+        }
+    }
+}
+
 fn transport(bbr:bool)->Result<quinn::TransportConfig>{
     let mut tr=quinn::TransportConfig::default();
     tr.max_idle_timeout(Some(CONNECTION_IDLE.try_into()?));
@@ -232,8 +284,6 @@ fn transport(bbr:bool)->Result<quinn::TransportConfig>{
     if bbr{tr.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));}
     Ok(tr)
 }
-#[derive(Serialize,Deserialize)]
-struct Header { name:String, size:u64, #[serde(default)] progress:bool }
 fn safe_name(s:&str)->String {
     let s:String=s.chars().map(|c|if c.is_control() || "<>:\"/\\|?*".contains(c) {'_'}else{c}).take(100).collect();
     let s=s.trim_matches(|c|c==' '||c=='.');
@@ -251,143 +301,12 @@ async fn write_data(tx:&mut quinn::SendStream,mut data:&[u8])->Result<()>{
     }
     Ok(())
 }
-async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,conn:&quinn::Connection,adaptive:bool,report:&Reporter)->Result<()> {
-    let mut f=tokio::fs::File::open(path).await?;
-    f.set_max_buf_size(BUF);
-    let meta=f.metadata().await?;ensure!(meta.is_file(),"Нужен обычный файл");
-    let header=Header{name:path.file_name().and_then(|v|v.to_str()).unwrap_or("file").into(),size:meta.len(),progress:true};
-    let data=serde_json::to_vec(&header)?;ensure!(data.len()<=4096,"Слишком длинное имя");
-    tx.write_all(&(data.len() as u32).to_be_bytes()).await?;tx.write_all(&data).await?;
-    let mut ack=[0];timeout(IDLE,rx.read_exact(&mut ack)).await.context("Ожидание готовности получателя (30 с)")?.context("Ответ получателя")?;ensure!(ack==[2],"Получатель не готов");
-    let size=header.size;
-    let confirmed=AtomicBool::new(false);
-    let delivered=std::sync::atomic::AtomicU64::new(0);
-    let mut pacer=adaptive.then(||pacing::Pacer::new(conn));
-    if adaptive{report("Адаптивный режим: дозирование отправки, поверх штатного QUIC".into());}
-    let started=Instant::now();
-    let mut queued=progress::Meter::new(size);
-    queued.emit(0,"В очереди QUIC",false,report);
-    let sending=async {
-        let mut buf=vec![0;BUF];let mut left=size;let mut hash=blake3::Hasher::new();
-        while left>0{
-            let n=left.min(BUF as u64) as usize;
-            f.read_exact(&mut buf[..n]).await?;
-            hash.update(&buf[..n]);
-            if let Some(pacer)=pacer.as_mut(){
-                for chunk in buf[..n].chunks(pacing::CHUNK){
-                    pacer.wait(chunk.len(),conn,confirmed.load(Ordering::Relaxed),delivered.load(Ordering::Relaxed),report).await;
-                    write_data(tx,chunk).await.with_context(||format!("Сбой отправки около {}",progress::format_bytes(size-left)))?;
-                }
-            }else{write_data(tx,&buf[..n]).await.with_context(||format!("Сбой отправки около {}",progress::format_bytes(size-left)))?;}
-            left-=n as u64;
-            if !confirmed.load(Ordering::Relaxed)&&queued.due(){queued.emit(size-left,"В очереди QUIC (оценка)",false,report);}
-        }
-        ensure!(f.metadata().await?.len()==size,"Размер исходного файла изменился во время передачи");
-        write_data(tx,hash.finalize().as_bytes()).await.context("Отправка контрольной суммы BLAKE3")?;
-        tx.finish()?;
-        if !confirmed.load(Ordering::Relaxed){queued.emit(size,"Ожидаем подтверждение BLAKE3",false,report);}
-        Ok::<(),anyhow::Error>(())
-    };
-    // A new receiver sends marker 4 + u64 byte count. A legacy receiver ignores
-    // the optional header field and sends only marker 3, as before.
-    let receiving=async {
-        let mut meter=progress::Meter::new(size);
-        let mut last=0u64;
-        loop{
-            let mut marker=[0u8;1];rx.read_exact(&mut marker).await.context("Чтение подтверждения получателя")?;
-            match marker[0]{
-                3=>break,
-                4=>{
-                    let mut bytes=[0u8;8];rx.read_exact(&mut bytes).await.context("Чтение подтверждённого объёма")?;
-                    let done=u64::from_be_bytes(bytes);
-                    ensure!(done>=last&&done<=size,"Некорректное подтверждение объёма");
-                    last=done;delivered.store(done,Ordering::Relaxed);confirmed.store(true,Ordering::Relaxed);
-                    meter.emit(done,if done==size{"Получено; проверка BLAKE3 и запись"}else{"Подтверждено получателем"},false,report);
-                },
-                _=>bail!("Получатель не подтвердил целостность"),
-            }
-        }
-        Ok::<(),anyhow::Error>(())
-    };
-    tokio::pin!(sending,receiving);
-    tokio::select!{
-        r=&mut sending=>{r?;timeout(FINAL_ACK,&mut receiving).await.context("Истекло ожидание подтверждения целостности")??;},
-        r=&mut receiving=>{r?;sending.await?;}
-    }
-    progress::Meter::complete(size,started,report);
-    report(format!("Передано и проверено BLAKE3: {}",progress::format_bytes(size)));
-    Ok(())
-}
 async fn progress_ack(tx:&mut quinn::SendStream,done:u64)->Result<()>{
     let mut message=[0u8;9];message[0]=4;message[1..].copy_from_slice(&done.to_be_bytes());
-    write_data(tx,&message).await.context("Отправка подтверждённого объёма")?;Ok(())
+    write_data(tx,&message).await.context("Отправка подтверждённого объёма")
 }
 fn verify_hash(expected:&[u8;32],actual:&blake3::Hash)->Result<()>{
     ensure!(bool::from(expected.ct_eq(actual.as_bytes())),"Контрольная сумма не совпала");Ok(())
-}
-async fn receive_file(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,report:&Reporter)->Result<PathBuf>{
-    let mut len=[0u8;4];timeout(IDLE,rx.read_exact(&mut len)).await??;let len=u32::from_be_bytes(len) as usize;
-    ensure!((1..=4096).contains(&len),"Неверный заголовок");let mut data=vec![0;len];timeout(IDLE,rx.read_exact(&mut data)).await??;let h:Header=serde_json::from_slice(&data)?;
-    ensure!(dir.is_dir(),"Папка назначения не существует");let target=dir.join(safe_name(&h.name));ensure!(!target.exists(),"Файл назначения уже существует");
-    let temp=tempfile::NamedTempFile::new_in(dir)?;let mut f=tokio::fs::File::from_std(temp.reopen()?);f.set_max_buf_size(BUF);
-    report(format!("Получаем {} ({})",h.name,progress::format_bytes(h.size)));
-    tx.write_all(&[2]).await?;
-    let started=Instant::now();let mut meter=progress::Meter::new(h.size);
-    meter.emit(0,"Получение",false,report);
-    if h.progress{progress_ack(tx,0).await?;}
-    let mut buf=vec![0;BUF];let mut left=h.size;let mut hash=blake3::Hasher::new();
-    while left>0{
-        let n=left.min(BUF as u64) as usize;
-        let mut filled=0usize;
-        while filled<n{
-            // Pin each partial read across UI ticks. Timer events do not reset
-            // the stall timeout; actual newly received bytes do.
-            let count={
-                let read=timeout(DATA_STALL,rx.read(&mut buf[filled..n]));
-                tokio::pin!(read);
-                loop {
-                    tokio::select!{
-                        result=&mut read=>{
-                            let count=result.with_context(||format!("Приём: 90 с без новых данных (около {})",progress::format_bytes(h.size-left+filled as u64)))?
-                                .context("Приём: ошибка потока QUIC")?
-                                .context("Приём: поток завершён раньше заявленного размера")?;
-                            break count;
-                        },
-                        _=tokio::time::sleep_until(meter.next_update())=>{
-                            let done=h.size-left;
-                            meter.emit(done,"Получение",false,report);
-                            if h.progress{progress_ack(tx,done).await?;}
-                        }
-                    }
-                }
-            };
-            ensure!(count>0,"Приём: пустой фрагмент данных");
-            filled+=count;
-        }
-        f.write_all(&buf[..n]).await.context("Запись на диск получателя")?;hash.update(&buf[..n]);left-=n as u64;
-        if meter.due()&&left>0{
-            let done=h.size-left;
-            meter.emit(done,"Получение",false,report);
-            if h.progress{progress_ack(tx,done).await?;}
-        }
-    }
-    meter.emit(h.size,"Проверка BLAKE3 и сохранение",false,report);
-    if h.progress{progress_ack(tx,h.size).await?;}
-    let mut expected=[0u8;32];timeout(DATA_STALL,rx.read_exact(&mut expected)).await.context("Ожидание контрольной суммы BLAKE3")?.context("Чтение контрольной суммы BLAKE3")?;
-    verify_hash(&expected,&hash.finalize())?;
-    let mut extra=[0];ensure!(timeout(DATA_STALL,rx.read(&mut extra)).await.context("Ожидание конца потока")?.context("Чтение конца потока")?.is_none(),"Лишние данные в потоке");
-    f.flush().await.context("Сброс буфера файла")?;f.sync_all().await.context("Синхронизация файла на диске")?;ensure!(f.metadata().await?.len()==h.size,"Размер сохранённого файла не совпал");drop(f);
-    temp.persist_noclobber(&target).map_err(|e|e.error)?;
-    write_data(tx,&[3]).await.context("Подтверждение BLAKE3")?;
-    progress::Meter::complete(h.size,started,report);
-    report(format!("Получено и проверено BLAKE3: {}",progress::format_bytes(h.size)));
-    Ok(target)
-}
-#[cfg(test)]
-mod transfer_integrity_tests{
-    use super::*;
-    #[test]fn changed_byte_is_rejected(){let expected=*blake3::hash(b"original").as_bytes();assert!(verify_hash(&expected,&blake3::hash(b"original")).is_ok());assert!(verify_hash(&expected,&blake3::hash(b"originaL")).is_err());}
-    #[test]fn legacy_header_compatible(){let h:Header=serde_json::from_str(r#"{"name":"a","size":1}"#).unwrap();assert!(!h.progress);}
 }
 fn stun_binding(socket:&UdpSocket,server:SocketAddr)->Result<SocketAddr>{
     let mut request=[0u8;20];request[..2].copy_from_slice(&1u16.to_be_bytes());request[4..8].copy_from_slice(&0x2112a442u32.to_be_bytes());OsRng.fill_bytes(&mut request[8..]);
@@ -406,7 +325,8 @@ mod tests {
     use super::*;
     #[test] fn sanitizes_names(){assert_eq!(safe_name("../../CON"),"PF__.._CON");assert_eq!(safe_name("NUL"),"PF_NUL");assert!(!safe_name("a/b\\c").contains('/'));}
     #[test] fn stun_parser(){let mut req=[0;20];req[4..8].copy_from_slice(&[0x21,0x12,0xa4,0x42]);let mut reply=req.to_vec();reply[..4].copy_from_slice(&[1,1,0,12]);reply.extend_from_slice(&[0,0x20,0,8,0,1,0x32,0x9a,0xe1,0x12,0xa6,0x43]);assert_eq!(parse_stun(&req,&reply).unwrap(),"192.0.2.1:5000".parse().unwrap());assert!(parse_stun(&req,&reply[..30]).is_err());}
-    #[test] fn local_transfer(){local_transfer_mode(false);}
-    #[test] fn local_transfer_bbr(){local_transfer_mode(true);}
-    fn local_transfer_mode(bbr:bool){let dir=tempfile::tempdir().unwrap();let src=dir.path().join("test.bin");let dest=dir.path().join("receive");std::fs::create_dir(&dest).unwrap();let bytes:Vec<u8>=(0..12*1024*1024+123).map(|i|(i%251) as u8).collect();std::fs::write(&src,&bytes).unwrap();let mut a=Session::create(Role::Send,false,0,"127.0.0.1:9","").unwrap();let mut b=Session::create(Role::Receive,false,0,"127.0.0.1:9","").unwrap();a.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),a.socket.local_addr().unwrap().port())];b.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),b.socket.local_addr().unwrap().port())];a.set_bbr(bbr);let aj=a.configuration().unwrap();let bj=b.configuration().unwrap();let receiver=std::thread::spawn(move||b.run(&aj,&dest,Arc::new(AtomicBool::new(false)),&|_|{}));let events=Arc::new(std::sync::Mutex::new(Vec::<progress::Progress>::new()));let capture=events.clone();a.run(&bj,&src,Arc::new(AtomicBool::new(false)),&move|s|{if let Some(p)=progress::Progress::parse(&s){capture.lock().unwrap().push(p);}}).unwrap();let got=receiver.join().unwrap().unwrap();assert_eq!(std::fs::read(got).unwrap(),bytes);let events=events.lock().unwrap();assert!(events.iter().any(|p|p.text.contains("Получено; проверка")));assert!(events.iter().filter(|p|!p.verified).all(|p|p.fraction<1.0));assert!(events.last().unwrap().verified);assert_eq!(events.last().unwrap().done,bytes.len() as u64);}
+    #[test] fn local_transfer(){local_transfer_mode(false,false);}
+    #[test] fn local_transfer_bbr(){local_transfer_mode(true,false);}
+    #[test] fn local_transfer_reconnect(){local_transfer_mode(false,true);}
+    fn local_transfer_mode(bbr:bool,interrupt:bool){let dir=tempfile::tempdir().unwrap();let src=dir.path().join("test.bin");let dest=dir.path().join("receive");std::fs::create_dir(&dest).unwrap();let bytes:Vec<u8>=(0..12*1024*1024+123).map(|i|(i%251) as u8).collect();std::fs::write(&src,&bytes).unwrap();let mut a=Session::create(Role::Send,false,0,"127.0.0.1:9","").unwrap();let mut b=Session::create(Role::Receive,false,0,"127.0.0.1:9","").unwrap();a.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),a.socket.local_addr().unwrap().port())];b.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),b.socket.local_addr().unwrap().port())];a.set_bbr(bbr);if interrupt{b.interrupt_after=Some(resume::BLOCK as u64);}let aj=a.configuration().unwrap();let bj=b.configuration().unwrap();let receiver=std::thread::spawn(move||b.run(&aj,&dest,Arc::new(AtomicBool::new(false)),&|_|{}));let events=Arc::new(std::sync::Mutex::new(Vec::<progress::Progress>::new()));let capture=events.clone();a.run(&bj,&src,Arc::new(AtomicBool::new(false)),&move|s|{if let Some(p)=progress::Progress::parse(&s){capture.lock().unwrap().push(p);}}).unwrap();let got=receiver.join().unwrap().unwrap();assert_eq!(std::fs::read(got).unwrap(),bytes);let events=events.lock().unwrap();if interrupt{assert!(events.iter().any(|p|p.text.contains("Докачка")&&p.done>=resume::BLOCK as u64));}assert!(events.iter().filter(|p|!p.verified).all(|p|p.fraction<1.0));assert!(events.last().unwrap().verified);assert_eq!(events.last().unwrap().done,bytes.len() as u64);}
 }

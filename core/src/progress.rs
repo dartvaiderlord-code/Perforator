@@ -25,9 +25,10 @@ fn eta(seconds:f64)->String{
 }
 const WINDOW:Duration=Duration::from_secs(10);
 const UPDATE:Duration=Duration::from_millis(500);
-struct History{start:Instant,samples:std::collections::VecDeque<(Instant,u64)>}
+struct History{start:Instant,initial:u64,samples:std::collections::VecDeque<(Instant,u64)>}
 impl History{
-    fn new(start:Instant)->Self{let mut samples=std::collections::VecDeque::new();samples.push_back((start,0));Self{start,samples}}
+    fn new(start:Instant)->Self{Self::at(start,0)}
+    fn at(start:Instant,initial:u64)->Self{let mut samples=std::collections::VecDeque::new();samples.push_back((start,initial));Self{start,initial,samples}}
     fn observe(&mut self,now:Instant,done:u64)->(f64,f64){
         if let Some(last)=self.samples.back_mut(){
             if last.0==now{last.1=done;}else{self.samples.push_back((now,done));}
@@ -42,13 +43,14 @@ impl History{
         let elapsed=now.duration_since(cutoff).as_secs_f64();
         let total_elapsed=now.duration_since(self.start).as_secs_f64();
         let recent=if elapsed>=0.05{(done as f64-baseline).max(0.0)/elapsed/1e6}else{0.0};
-        let average=if total_elapsed>=0.05{done as f64/total_elapsed/1e6}else{0.0};
+        let average=if total_elapsed>=0.05{done.saturating_sub(self.initial) as f64/total_elapsed/1e6}else{0.0};
         (recent,average)
     }
 }
 pub(crate) struct Meter{total:u64,last:Instant,history:History}
 impl Meter{
-    pub fn new(total:u64)->Self{let now=Instant::now();Self{total,last:now,history:History::new(now)}}
+    pub fn new(total:u64)->Self{Self::new_at(total,0)}
+    pub fn new_at(total:u64,offset:u64)->Self{let now=Instant::now();Self{total,last:now,history:History::at(now,offset)}}
     pub fn due(&self)->bool{self.last.elapsed()>=UPDATE}
     pub fn next_update(&self)->Instant{self.last+UPDATE}
     pub fn emit(&mut self,done:u64,stage:&str,verified:bool,report:&Reporter){
@@ -56,13 +58,14 @@ impl Meter{
         self.last=now;
         let fraction=if verified{1.0}else if self.total==0{0.0}else{(done as f64/self.total as f64).clamp(0.0,0.999) as f32};
         let remain=if done>=self.total||speed<=0.0{"—".into()}else{eta((self.total-done) as f64/(speed*1e6))};
-        let text=format!("{stage}\n{} / {} · {:.1}%\nЗа 10 с: {:.2} МБ/с · За сеанс: {:.2} МБ/с\nОсталось: {remain}",format_bytes(done),format_bytes(self.total),fraction*100.0,speed,average);
+        let text=format!("{stage}\n{} / {} · {:.1}%\nЗа 10 с: {:.2} МБ/с · За попытку: {:.2} МБ/с\nОсталось: {remain}",format_bytes(done),format_bytes(self.total),fraction*100.0,speed,average);
         Progress{done,total:self.total,mbps:speed,average_mbps:average,fraction,verified,text}.report(report);
     }
-    pub fn complete(total:u64,started:Instant,report:&Reporter){
+    pub fn complete(total:u64,started:Instant,report:&Reporter){Self::complete_from(total,0,started,report);}
+    pub fn complete_from(total:u64,offset:u64,started:Instant,report:&Reporter){
         let seconds=started.elapsed().as_secs_f64().max(0.001);
-        let speed=total as f64/seconds/1e6;
-        let text=format!("Целостность подтверждена BLAKE3\n{} / {} · 100%\nСредняя скорость за сеанс: {:.2} МБ/с\nВремя передачи и проверки: {}",format_bytes(total),format_bytes(total),speed,eta(seconds));
+        let speed=total.saturating_sub(offset) as f64/seconds/1e6;
+        let text=format!("Целостность подтверждена BLAKE3\n{} / {} · 100%\nСредняя скорость за попытку: {:.2} МБ/с\nВремя передачи и проверки: {}",format_bytes(total),format_bytes(total),speed,eta(seconds));
         Progress{done:total,total,mbps:speed,average_mbps:speed,fraction:1.0,verified:true,text}.report(report);
     }
 }
