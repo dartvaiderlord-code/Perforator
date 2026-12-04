@@ -1,4 +1,4 @@
-//! Local QR encoding and decoding. QR carries the same v3 JSON as .pfor.
+//! Local QR encoding and decoding. QR carries the same v4 JSON as .pfor.
 use super::*;
 use image::{GrayImage, Luma};
 use qrcode::{QrCode, EcLevel, Color};

@@ -9,11 +9,11 @@ static PROGRESS:Mutex<String>=Mutex::new(String::new());
 fn record(s:String){if progress::Progress::is_event(&s){if let Some(v)=progress::Progress::parse(&s){*PROGRESS.lock().unwrap()=serde_json::to_string(&v).unwrap_or_default();}return;}if !s.starts_with("Передано:")&&!s.starts_with("Получено:")&&!s.starts_with("Адаптивный режим: лимит"){let mut log=LOG.lock().unwrap();if log.len()>=100{log.remove(0);}log.push(s.clone());}*STATUS.lock().unwrap()=s;}
 fn input(env:&mut JNIEnv,s:&JString)->Result<String>{Ok(env.get_string(s)?.into())}
 fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(e)=>format!("ERROR: {e:#}")};env.new_string(s).map(|x|x.into_raw()).unwrap_or(std::ptr::null_mut())}
-#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeCreate(mut env:JNIEnv,_:JClass,role:jint,ipv6:jint,port:jint,manual:JString,stun:JString,router:jint,predict:jint,bbr:jint,adaptive:jint)->jstring{
-    let r=(||{ensure!((0..=65535).contains(&port),"Неверный порт");ensure!(CANCEL.lock().unwrap().is_none(),"Передача уже идёт");let m=input(&mut env,&manual)?;let s=input(&mut env,&stun)?;let mut session=SESSION.lock().unwrap();*session=None;let mut new=Session::create_with_options(if role==0{Role::Send}else{Role::Receive},ipv6!=0,port as u16,&m,&s,router!=0,predict!=0)?;new.set_bbr(bbr!=0);new.set_adaptive(adaptive!=0);let config=new.configuration()?;LOG.lock().unwrap().clear();PROGRESS.lock().unwrap().clear();record(new.diagnosis().to_owned());*session=Some(new);Ok(config)})();output(&mut env,r)
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeCreate(mut env:JNIEnv,_:JClass,role:jint,ipv6:jint,port:jint,manual:JString,stun:JString,router:jint,predict:jint,mode:jint,limit:JString,megabytes:jint)->jstring{
+    let r=(||{ensure!((0..=65535).contains(&port),"Неверный порт");ensure!(CANCEL.lock().unwrap().is_none(),"Передача уже идёт");let m=input(&mut env,&manual)?;let s=input(&mut env,&stun)?;let speed=SpeedSettings::parse(SpeedMode::from_index(mode),&input(&mut env,&limit)?,megabytes!=0)?;let mut session=SESSION.lock().unwrap();*session=None;let mut new=Session::create_with_options(if role==0{Role::Send}else{Role::Receive},ipv6!=0,port as u16,&m,&s,router!=0,predict!=0)?;new.set_speed(speed)?;let config=new.configuration()?;LOG.lock().unwrap().clear();PROGRESS.lock().unwrap().clear();record(new.diagnosis().to_owned());*session=Some(new);Ok(config)})();output(&mut env,r)
 }
-#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeRun(mut env:JNIEnv,_:JClass,peer:JString,path:JString,scheduled:JString)->jstring{
-    let r=(||{let p=input(&mut env,&peer)?;let path=input(&mut env,&path)?;let when=input(&mut env,&scheduled)?;scheduled_time(&when)?;let mut slot=CANCEL.lock().unwrap();ensure!(slot.is_none(),"Передача уже идёт");let session=SESSION.lock().unwrap().take().context("Сначала создайте приглашение")?;let cancel=Arc::new(AtomicBool::new(false));*slot=Some(cancel.clone());*PROGRESS.lock().unwrap()=String::new();*STATUS.lock().unwrap()="Подключение…".into();drop(slot);let result=session.run_scheduled(&p,Path::new(&path),cancel,&record,&when);*CANCEL.lock().unwrap()=None;if let Err(e)=&result{let mut raw=PROGRESS.lock().unwrap();if let Ok(mut p)=serde_json::from_str::<progress::Progress>(&raw){p.interrupted();*raw=serde_json::to_string(&p).unwrap_or_default();}drop(raw);record(format!("Ошибка: {e:#}"));}Ok(result?.to_string_lossy().into_owned())})();output(&mut env,r)
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeRun(mut env:JNIEnv,_:JClass,peer:JString,path:JString,scheduled:JString,mode:jint,limit:JString,megabytes:jint)->jstring{
+    let r=(||{let p=input(&mut env,&peer)?;let path=input(&mut env,&path)?;let when=input(&mut env,&scheduled)?;scheduled_time(&when)?;let speed=SpeedSettings::parse(SpeedMode::from_index(mode),&input(&mut env,&limit)?,megabytes!=0)?;let mut slot=CANCEL.lock().unwrap();ensure!(slot.is_none(),"Передача уже идёт");let mut session=SESSION.lock().unwrap().take().context("Сначала создайте приглашение")?;session.set_speed(speed)?;let cancel=Arc::new(AtomicBool::new(false));*slot=Some(cancel.clone());*PROGRESS.lock().unwrap()=String::new();*STATUS.lock().unwrap()="Подключение…".into();drop(slot);let result=session.run_scheduled(&p,Path::new(&path),cancel,&record,&when);*CANCEL.lock().unwrap()=None;if let Err(e)=&result{let mut raw=PROGRESS.lock().unwrap();if let Ok(mut p)=serde_json::from_str::<progress::Progress>(&raw){p.interrupted();*raw=serde_json::to_string(&p).unwrap_or_default();}drop(raw);record(format!("Ошибка: {e:#}"));}Ok(result?.to_string_lossy().into_owned())})();output(&mut env,r)
 }
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeCancel(_:JNIEnv,_:JClass){if let Some(c)=CANCEL.lock().unwrap().as_ref(){c.store(true,Ordering::Relaxed);}}
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeStatus(mut env:JNIEnv,_:JClass)->jstring{let s=STATUS.lock().unwrap().clone();output(&mut env,Ok(s))}
@@ -32,3 +32,36 @@ fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(
 }
 
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeProgress(mut env:JNIEnv,_:JClass)->jstring{let s=PROGRESS.lock().unwrap().clone();output(&mut env,Ok(s))}
+
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeContacts(mut env:JNIEnv,_:JClass,path:JString)->jstring{
+    let r=(||{let p=input(&mut env,&path)?;Ok(serde_json::to_string(&contacts::list(Path::new(&p))?)?)})();output(&mut env,r)
+}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeSaveContact(mut env:JNIEnv,_:JClass,path:JString,nick:JString,peer:JString,network:JString,mode:jint,limit:JString,megabytes:jint)->jstring{
+    let r=(||{
+        ensure!(CANCEL.lock().unwrap().is_none(),"Передача уже идёт");
+        let path=input(&mut env,&path)?;let nick=input(&mut env,&nick)?;let peer=input(&mut env,&peer)?;
+        let network:contacts::Network=serde_json::from_str(&input(&mut env,&network)?)?;
+        let speed=SpeedSettings::parse(SpeedMode::from_index(mode),&input(&mut env,&limit)?,megabytes!=0)?;
+        let mut guard=SESSION.lock().unwrap();let s=guard.as_mut().context("Сначала создайте приглашение")?;s.set_speed(speed)?;
+        let v=contacts::save(Path::new(&path),s,&peer,&nick,network)?;Ok(serde_json::to_string(&v)?)
+    })();output(&mut env,r)
+}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeOpenContact(mut env:JNIEnv,_:JClass,path:JString,id:JString,role:jint,best:jint)->jstring{
+    let r=(||{
+        ensure!(CANCEL.lock().unwrap().is_none(),"Передача уже идёт");
+        let path=input(&mut env,&path)?;let id=input(&mut env,&id)?;let path=Path::new(&path);
+        let v=contacts::list(path)?.into_iter().find(|v|v.id==id).context("Контакт не найден")?;
+        let speed=if best!=0{v.best.map(|v|v.settings).unwrap_or(v.speed)}else{v.speed};
+        let mut session=SESSION.lock().unwrap();*session=None;
+        let (s,peer,view)=contacts::restore(path,&id,if role==0{Role::Send}else{Role::Receive},Some(speed))?;
+        let own=s.configuration()?;LOG.lock().unwrap().clear();PROGRESS.lock().unwrap().clear();record(s.diagnosis().to_owned());
+        *session=Some(s);
+        Ok(serde_json::json!({"own":own,"peer":peer,"view":view,"mode":speed.mode.index(),"limit":speed.limit_mbps}).to_string())
+    })();output(&mut env,r)
+}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeContactAvatar(mut env:JNIEnv,_:JClass,path:JString,id:JString,image:JString)->jstring{
+    let r=(||{let p=input(&mut env,&path)?;let id=input(&mut env,&id)?;let im=input(&mut env,&image)?;contacts::set_avatar(Path::new(&p),&id,if im.is_empty(){None}else{Some(Path::new(&im))})?;Ok(String::new())})();output(&mut env,r)
+}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeDeleteContact(mut env:JNIEnv,_:JClass,path:JString,id:JString)->jstring{
+    let r=(||{let p=input(&mut env,&path)?;let id=input(&mut env,&id)?;contacts::remove(Path::new(&p),&id)?;Ok(String::new())})();output(&mut env,r)
+}
