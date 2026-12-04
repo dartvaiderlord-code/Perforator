@@ -2,7 +2,9 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket, ToSocketAddrs}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+mod traversal;
+use traversal::*;
 use subtle::ConstantTimeEq;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::{timeout, Instant}};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -10,7 +12,6 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 const SERVER_NAME: &str = "perforator.invalid";
 const MAGIC: &[u8; 8] = b"PERFOR01";
 const IDLE: Duration = Duration::from_secs(30);
-const CONNECT: Duration = Duration::from_secs(120);
 const BUF: usize = 128 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
@@ -18,7 +19,7 @@ pub enum Role { Send, Receive }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invite { version: u8, role: Role, token: String, candidates: Vec<SocketAddr>, certificate: Option<String> }
-pub struct Session { socket: UdpSocket, invite: Invite, secret_key: Option<Vec<u8>> }
+pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, diagnosis: String }
 pub type Reporter = dyn Fn(String) + Send + Sync;
 fn token() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); STANDARD.encode(b) }
 fn valid_addr(a: SocketAddr) -> bool {
@@ -28,7 +29,7 @@ fn valid_addr(a: SocketAddr) -> bool {
 fn parse_invite(s: &str) -> Result<Invite> {
     ensure!(s.len()<=16384, "Слишком большой файл соединения");
     let x:Invite=serde_json::from_str(s).context("Неверный формат приглашения")?;
-    ensure!(x.version==1,"Несовместимая версия");
+    ensure!(x.version==2,"Несовместимое приглашение. Обновите оба устройства до 0.2.0.");
     ensure!(STANDARD.decode(&x.token)?.len()==32,"Некорректный ключ сеанса");
     ensure!(!x.candidates.is_empty() && x.candidates.len()<=12 && x.candidates.iter().all(|a|valid_addr(*a)),"Некорректные адреса");
     match (x.role,&x.certificate) {
@@ -40,47 +41,67 @@ fn parse_invite(s: &str) -> Result<Invite> {
 }
 impl Session {
     pub fn create(role:Role, ipv6:bool, port:u16, manual:&str, stun:&str) -> Result<Self> {
-        let bind = if ipv6 { SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(),port) } else { SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(),port) };
-        let socket=UdpSocket::bind(bind).context("Не удалось открыть UDP-порт")?;
+        let (socket,mode)=bind_socket(ipv6,port).context("Не удалось открыть UDP-порт")?;
         let port=socket.local_addr()?.port();
         let mut candidates=Vec::new();
+        let mut local=Vec::new(); let mut observations=Vec::new(); let mut servers=Vec::new(); let mut notes=Vec::new();
         for addr in manual.split(|c:char| c==',' || c==';' || c.is_whitespace()).filter(|s|!s.is_empty()) {
             let a:SocketAddr=addr.parse().context("Введите IP:порт (IPv6 в квадратных скобках)")?;
-            ensure!(a.is_ipv6()==ipv6 && valid_addr(a),"Адрес не соответствует выбранному семейству IP");
+            ensure!(mode.supports(a) && valid_addr(a),"Адрес не соответствует доступному семейству IP");
             if !candidates.contains(&a) { candidates.push(a); }
         }
-        if !stun.trim().is_empty() {
-            let a:SocketAddr=stun.trim().parse().context("STUN: нужен числовой IP:порт")?;
-            ensure!(a.is_ipv6()==ipv6 && valid_addr(a),"STUN: неверное семейство IP");
-            let mapped=stun_binding(&socket,a)?;
-            if !candidates.contains(&mapped) { candidates.push(mapped); }
-        }
         if let Ok(interfaces)=if_addrs::get_if_addrs() {
-            for i in interfaces { let a=SocketAddr::new(i.ip(),port); if a.is_ipv6()==ipv6 && valid_addr(a) && !a.ip().is_loopback() && !candidates.contains(&a) { candidates.push(a); } }
+            for i in interfaces { let a=SocketAddr::new(i.ip(),port); if mode.supports(a) && valid_addr(a) && !a.ip().is_loopback() && !local.contains(&a) { local.push(a); } }
         }
-        candidates.truncate(12);
+        // Only resolve explicitly configured STUN endpoints. No built-in network dependency.
+        for value in stun.split(|c:char| c==',' || c==';' || c.is_whitespace()).filter(|s|!s.is_empty()).take(3) {
+            match value.to_socket_addrs() {
+                Ok(addrs)=> {
+                    let addrs:Vec<_>=addrs.filter(|a| mode.supports(*a)&&valid_addr(*a)).take(2).collect();
+                    if addrs.is_empty(){notes.push(format!("{value}: нет подходящего адреса"));}
+                    for a in addrs {
+                        if servers.contains(&a) || servers.len()>=4 {continue;}
+                        match stun_binding(&socket,mode.socket_addr(a)) {
+                            Ok(mapped)=>{servers.push(a);observations.push((a,mapped));if !candidates.contains(&mapped){candidates.push(mapped);}},
+                            Err(_)=>notes.push(format!("{a}: STUN не ответил")),
+                        }
+                    }
+                },
+                Err(_)=>notes.push(format!("{value}: адрес не разрешён")),
+            }
+        }
+        for a in &local {if !candidates.contains(a){candidates.push(*a);}}
+        candidates.sort_by_key(|a| candidate_rank(*a)); candidates.truncate(12);
         ensure!(!candidates.is_empty(),"Не найден подходящий IP. Укажите адрес вручную.");
+        let diagnosis=diagnose(mode,&local,&observations,&notes,stun.trim().is_empty());
+        let lease=MappingLease::start(&socket,mode,&servers)?;
         let (certificate,secret_key)=if role==Role::Receive {
             let cert=rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
             (Some(STANDARD.encode(cert.cert.der())),Some(cert.key_pair.serialize_der()))
         } else {(None,None)};
-        Ok(Self{socket,invite:Invite{version:1,role,token:token(),candidates,certificate},secret_key})
+        Ok(Self{socket,mode,invite:Invite{version:2,role,token:token(),candidates,certificate},secret_key,lease,diagnosis})
     }
+    pub fn diagnosis(&self)->&str { &self.diagnosis }
     pub fn configuration(&self)->Result<String>{ Ok(serde_json::to_string_pretty(&self.invite)?) }
-    pub fn run(self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter)->Result<PathBuf>{
+    pub fn run(mut self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter)->Result<PathBuf>{
         let peer=parse_invite(peer_json)?;
         ensure!(peer.role!=self.invite.role,"Один участник должен отправлять, другой получать");
-        let ipv6=self.socket.local_addr()?.is_ipv6();
-        let peers:Vec<_>=peer.candidates.iter().copied().filter(|a|a.is_ipv6()==ipv6).collect();
-        ensure!(!peers.is_empty(),"Нет адресов одного семейства IP");
+        let mut peers:Vec<_>=peer.candidates.iter().copied().filter(|a|self.mode.supports(*a)).collect();
+        peers.sort_by_key(|a|candidate_rank(*a));
+        ensure!(!peers.is_empty(),"Нет совместимых IPv4/IPv6 адресов");
+        drop(self.lease.take());
+        report(self.diagnosis.clone());
         let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         rt.block_on(async {
             let work=self.transfer(peer,peers,path,report);
             tokio::select! { result=work=>result, _=async { while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(100)).await; } }=>Err(anyhow!("Отменено")) }
         })
     }
-    async fn transfer(self, peer:Invite, peers:Vec<SocketAddr>, path:&Path, report:&Reporter)->Result<PathBuf>{
+    async fn transfer(self, peer:Invite, mut peers:Vec<SocketAddr>, path:&Path, report:&Reporter)->Result<PathBuf>{
         let role=self.invite.role;
+        report(format!("Проверка {} адресов (IPv4/IPv6, до 90 секунд)…",peers.len()));
+        let learned=discover_peer(&self.socket,self.mode,role,&self.invite.token,&peer.token,&peers,report).await?;
+        if let Some(addr)=learned { peers.retain(|a|*a!=addr); peers.insert(0,addr); }
         let server=if role==Role::Receive {
             let cert=CertificateDer::from(STANDARD.decode(self.invite.certificate.as_ref().unwrap())?);
             let key=PrivatePkcs8KeyDer::from(self.secret_key.unwrap());
@@ -94,12 +115,12 @@ impl Session {
             let mut tr=quinn::TransportConfig::default(); tr.max_idle_timeout(Some(IDLE.try_into()?)); tr.keep_alive_interval(Some(Duration::from_secs(5))); cfg.transport_config(Arc::new(tr)); endpoint.set_default_client_config(cfg);
         }
         let probe_socket=self.socket; probe_socket.set_nonblocking(true)?;
-        let probe_peers=peers.clone();
+        let probe_peers:Vec<_>=peers.iter().map(|a|self.mode.socket_addr(*a)).collect();
         let punch=tokio::spawn(async move { loop { for a in &probe_peers { let _=probe_socket.send_to(b"\x00PF-PUNCH-v1",a); } tokio::time::sleep(Duration::from_millis(700)).await; } });
         struct Abort(tokio::task::JoinHandle<()>); impl Drop for Abort {fn drop(&mut self){self.0.abort();}}
         let guard=Abort(punch);
-        report("Поиск прямого соединения (до 120 секунд)…".into());
-        let deadline=Instant::now()+CONNECT;
+        report("Установка защищённого QUIC-канала (до 30 секунд)…".into());
+        let deadline=Instant::now()+Duration::from_secs(30);
         let (conn, mut tx, mut rx)=if role==Role::Send {
             let conn=loop {
                 if Instant::now()>=deadline {bail!("Прямое соединение не установлено. Проверьте NAT, адреса и межсетевой экран.");}
@@ -126,7 +147,7 @@ impl Session {
             }
         };
         drop(guard);
-        report(format!("Прямой защищённый канал: {}",conn.remote_address()));
+        report(format!("Прямой защищённый канал: {}",normalize_addr(conn.remote_address())));
         let result=if role==Role::Send {send_file(path,&mut tx,&mut rx,report).await?;path.to_path_buf()} else {receive_file(path,&mut tx,&mut rx,report).await?};
         if role==Role::Receive { tx.finish()?; } let _=timeout(Duration::from_secs(5),tx.stopped()).await;
         conn.close(0u32.into(),b"done"); let _=timeout(Duration::from_secs(5),endpoint.wait_idle()).await;
@@ -163,7 +184,7 @@ async fn receive_file(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStr
 fn stun_binding(socket:&UdpSocket,server:SocketAddr)->Result<SocketAddr>{
     let mut request=[0u8;20];request[..2].copy_from_slice(&1u16.to_be_bytes());request[4..8].copy_from_slice(&0x2112a442u32.to_be_bytes());OsRng.fill_bytes(&mut request[8..]);
     socket.set_read_timeout(Some(Duration::from_millis(700)))?;
-    let result=(|| {let mut data=[0u8;2048];for _ in 0..3 {socket.send_to(&request,server)?;let deadline=std::time::Instant::now()+Duration::from_millis(700);while std::time::Instant::now()<deadline {match socket.recv_from(&mut data){Ok((n,from)) if from==server=>{if let Ok(a)=parse_stun(&request,&data[..n]) {return Ok(a);}},Ok(_)=>{},Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut)=>break,Err(e)=>return Err(e.into())}}}bail!("STUN не ответил; проверьте адрес или отключите STUN")})();socket.set_read_timeout(None)?;result
+    let result=(|| {let mut data=[0u8;2048];for _ in 0..3 {socket.send_to(&request,server)?;let deadline=std::time::Instant::now()+Duration::from_millis(700);while std::time::Instant::now()<deadline {match socket.recv_from(&mut data){Ok((n,from)) if normalize_addr(from)==normalize_addr(server)=>{if let Ok(a)=parse_stun(&request,&data[..n]) {return Ok(normalize_addr(a));}},Ok(_)=>{},Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut)=>break,Err(e)=>return Err(e.into())}}}bail!("STUN не ответил; проверьте адрес или отключите STUN")})();socket.set_read_timeout(None)?;result
 }
 fn parse_stun(req:&[u8;20],data:&[u8])->Result<SocketAddr>{
     ensure!(data.len()>=20 && data[..2]==[1,1] && data[4..20]==req[4..20],"Не тот STUN ответ");let end=20+u16::from_be_bytes([data[2],data[3]]) as usize;ensure!(end<=data.len() && end%4==0,"Обрезанный STUN ответ");let mut i=20;
