@@ -19,3 +19,13 @@ fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(
 
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeLog(mut env:JNIEnv,_:JClass)->jstring{let s=LOG.lock().unwrap().join("\n");output(&mut env,Ok(s))}
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeValidateTime(mut env:JNIEnv,_:JClass,s:JString)->jstring{let r=input(&mut env,&s).and_then(|s|scheduled_time(&s)).map(|_|String::new());output(&mut env,r)}
+
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeQr(mut env:JNIEnv,_:JClass,text:JString)->jstring{
+    let r=input(&mut env,&text).and_then(|s|qr::png(&s)).map(|v|STANDARD.encode(v));output(&mut env,r)
+}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeReadQr(mut env:JNIEnv,_:JClass,path:JString,role:jint)->jstring{
+    let r=input(&mut env,&path).and_then(|s|qr::decode_file(Path::new(&s),if role==0{Role::Send}else{Role::Receive}));output(&mut env,r)
+}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeValidateInvite(mut env:JNIEnv,_:JClass,text:JString,role:jint)->jstring{
+    let r=input(&mut env,&text).and_then(|s|qr::validate_peer(&s,if role==0{Role::Send}else{Role::Receive}));output(&mut env,r)
+}
