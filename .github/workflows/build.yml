@@ -21,6 +21,7 @@ jobs:
           name: Perforator-Windows-x64
           path: target/release/perforator.exe
   android:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[windows-only]')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -78,7 +79,7 @@ jobs:
         with:
           tag_name: v0.9.0-alpha-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          name: Perforator 0.9.0 alpha (build ${{ github.run_number }})
+          name: Perforator Windows 0.9.0 / Android 0.9.1 (build ${{ github.run_number }})
           files: release/*
           prerelease: true
           generate_release_notes: true
@@ -101,5 +102,25 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: Perforator 0.9.1 Android (build ${{ github.run_number }})
           files: release/perforator-android.apk
+          prerelease: true
+          generate_release_notes: true
+
+  windows-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[windows-only]')
+    needs: [windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Perforator-Windows-x64
+          path: release
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.9.0-windows-alpha-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Perforator 0.9.0 Windows (build ${{ github.run_number }})
+          files: release/perforator.exe
           prerelease: true
           generate_release_notes: true
