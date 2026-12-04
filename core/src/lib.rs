@@ -4,6 +4,7 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket, ToSocketAddrs}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 mod traversal;
+pub mod progress;
 pub mod qr;
 mod router;
 use traversal::*;
@@ -15,14 +16,15 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 const SERVER_NAME: &str = "perforator.invalid";
 const MAGIC: &[u8; 8] = b"PERFOR01";
 const IDLE: Duration = Duration::from_secs(30);
-const BUF: usize = 128 * 1024;
+const BUF: usize = 512 * 1024;
+const FINAL_ACK: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
 pub enum Role { Send, Receive }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invite { version: u8, role: Role, token: String, candidates: Vec<SocketAddr>, certificate: Option<String> }
-pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String }
+pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String, bbr: bool }
 pub type Reporter = dyn Fn(String) + Send + Sync;
 fn token() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); STANDARD.encode(b) }
 fn valid_addr(a: SocketAddr) -> bool {
@@ -103,8 +105,9 @@ impl Session {
             let cert=rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
             (Some(STANDARD.encode(cert.cert.der())),Some(cert.key_pair.serialize_der()))
         } else {(None,None)};
-        Ok(Self{socket,mode,invite:Invite{version:2,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis})
+        Ok(Self{socket,mode,invite:Invite{version:2,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis,bbr:false})
     }
+    pub fn set_bbr(&mut self,enabled:bool){self.bbr=enabled;}
     pub fn diagnosis(&self)->&str { &self.diagnosis }
     pub fn configuration(&self)->Result<String>{ Ok(serde_json::to_string_pretty(&self.invite)?) }
     pub fn run(self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter)->Result<PathBuf>{
@@ -139,17 +142,23 @@ impl Session {
         report(format!("Проверка {} адресов (IPv4/IPv6, до 90 секунд)…",peers.len()));
         let learned=discover_peer(&self.socket,self.mode,role,&self.invite.token,&peer.token,&peers,report).await?;
         if let Some(addr)=learned { peers.retain(|a|*a!=addr); peers.insert(0,addr); }
+        // Best effort: some OSes cap socket buffers. No administrator privileges required.
+        let sock=socket2::SockRef::from(&self.socket);
+        let _=sock.set_recv_buffer_size(4*1024*1024);
+        let _=sock.set_send_buffer_size(4*1024*1024);
+        report(format!("UDP-буферы: приём {}, отправка {}; QUIC: {}",sock.recv_buffer_size().map(|n|progress::format_bytes(n as u64)).unwrap_or_else(|_|"неизвестно".into()),sock.send_buffer_size().map(|n|progress::format_bytes(n as u64)).unwrap_or_else(|_|"неизвестно".into()),if self.bbr{"BBR (эксперимент)"}else{"CUBIC"}));
+        drop(sock);
         let server=if role==Role::Receive {
             let cert=CertificateDer::from(STANDARD.decode(self.invite.certificate.as_ref().unwrap())?);
             let key=PrivatePkcs8KeyDer::from(self.secret_key.unwrap());
             let mut cfg=quinn::ServerConfig::with_single_cert(vec![cert],key.into())?;
-            let mut tr=quinn::TransportConfig::default(); tr.max_idle_timeout(Some(IDLE.try_into()?)); tr.keep_alive_interval(Some(Duration::from_secs(5))); tr.max_concurrent_bidi_streams(1u32.into()); tr.max_concurrent_uni_streams(0u32.into()); cfg.transport=Arc::new(tr); Some(cfg)
+            let tr=transport(self.bbr)?; cfg.transport=Arc::new(tr); Some(cfg)
         } else {None};
         let mut endpoint=quinn::Endpoint::new(quinn::EndpointConfig::default(),server,self.socket.try_clone()?,Arc::new(quinn::TokioRuntime))?;
         if role==Role::Send {
             let mut roots=rustls::RootCertStore::empty(); roots.add(CertificateDer::from(STANDARD.decode(peer.certificate.as_ref().unwrap())?))?;
             let mut cfg=quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
-            let mut tr=quinn::TransportConfig::default(); tr.max_idle_timeout(Some(IDLE.try_into()?)); tr.keep_alive_interval(Some(Duration::from_secs(5))); cfg.transport_config(Arc::new(tr)); endpoint.set_default_client_config(cfg);
+            let tr=transport(self.bbr)?; cfg.transport_config(Arc::new(tr)); endpoint.set_default_client_config(cfg);
         }
         let probe_socket=self.socket; probe_socket.set_nonblocking(true)?;
         let probe_peers:Vec<_>=peers.iter().map(|a|self.mode.socket_addr(*a)).collect();
@@ -188,38 +197,139 @@ impl Session {
         report(format!("Прямой защищённый канал: {}",normalize_addr(conn.remote_address())));
         let transfer_started=Instant::now();
         let result=if role==Role::Send {send_file(path,&mut tx,&mut rx,report).await?;path.to_path_buf()} else {receive_file(path,&mut tx,&mut rx,report).await?};
+        let stats=conn.stats().path;
+        report(format!("QUIC: RTT {:.1} мс, потеряно пакетов {}/{}, окно перегрузки {}",stats.rtt.as_secs_f64()*1000.0,stats.lost_packets,stats.sent_packets,progress::format_bytes(stats.cwnd)));
         if role==Role::Receive { tx.finish()?; } let _=timeout(Duration::from_secs(5),tx.stopped()).await;
         conn.close(0u32.into(),b"done"); let _=timeout(Duration::from_secs(5),endpoint.wait_idle()).await;
         report(format!("Сеанс завершён за {:.1} с",transfer_started.elapsed().as_secs_f64()));
         Ok(result)
     }
 }
+fn transport(bbr:bool)->Result<quinn::TransportConfig>{
+    let mut tr=quinn::TransportConfig::default();
+    tr.max_idle_timeout(Some(IDLE.try_into()?));
+    tr.keep_alive_interval(Some(Duration::from_secs(5)));
+    // Enough in-flight data for 100+ Mbit/s even on higher-RTT paths; bounded per connection.
+    let window=if cfg!(target_os="android"){4*1024*1024u32}else{8*1024*1024u32};
+    tr.stream_receive_window(window.into());
+    tr.receive_window((window*2).into());
+    tr.send_window(u64::from(window));
+    tr.max_concurrent_bidi_streams(1u32.into());
+    tr.max_concurrent_uni_streams(0u32.into());
+    if bbr{tr.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));}
+    Ok(tr)
+}
 #[derive(Serialize,Deserialize)]
-struct Header { name:String, size:u64 }
+struct Header { name:String, size:u64, #[serde(default)] progress:bool }
 fn safe_name(s:&str)->String {
     let s:String=s.chars().map(|c|if c.is_control() || "<>:\"/\\|?*".contains(c) {'_'}else{c}).take(100).collect();
     let s=s.trim_matches(|c|c==' '||c=='.');
     format!("PF_{}",if s.is_empty(){"file"}else{s})
 }
 async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,report:&Reporter)->Result<()> {
-    let mut f=tokio::fs::File::open(path).await?; let meta=f.metadata().await?; ensure!(meta.is_file(),"Нужен обычный файл");
-    let header=Header{name:path.file_name().and_then(|v|v.to_str()).unwrap_or("file").into(),size:meta.len()};
-    let data=serde_json::to_vec(&header)?; ensure!(data.len()<=4096,"Слишком длинное имя"); tx.write_all(&(data.len() as u32).to_be_bytes()).await?;tx.write_all(&data).await?;
-    let mut ack=[0]; timeout(IDLE,rx.read_exact(&mut ack)).await??;ensure!(ack==[2],"Получатель не готов");
-    let mut buf=vec![0;BUF];let mut left=header.size;let mut hash=blake3::Hasher::new();let mut last=Instant::now();
-    while left>0 {let n=left.min(BUF as u64) as usize; f.read_exact(&mut buf[..n]).await?; hash.update(&buf[..n]);timeout(IDLE,tx.write_all(&buf[..n])).await??;left-=n as u64; if last.elapsed()>=Duration::from_millis(250){report(format!("Передано: {} / {} байт",header.size-left,header.size));last=Instant::now();}}
-    tx.write_all(hash.finalize().as_bytes()).await?;tx.finish()?;
-    timeout(IDLE,rx.read_exact(&mut ack)).await??;ensure!(ack==[3],"Нет подтверждения целостности");report(format!("Передано и проверено: {} байт",header.size));Ok(())
+    let mut f=tokio::fs::File::open(path).await?;
+    f.set_max_buf_size(BUF);
+    let meta=f.metadata().await?;ensure!(meta.is_file(),"Нужен обычный файл");
+    let header=Header{name:path.file_name().and_then(|v|v.to_str()).unwrap_or("file").into(),size:meta.len(),progress:true};
+    let data=serde_json::to_vec(&header)?;ensure!(data.len()<=4096,"Слишком длинное имя");
+    tx.write_all(&(data.len() as u32).to_be_bytes()).await?;tx.write_all(&data).await?;
+    let mut ack=[0];timeout(IDLE,rx.read_exact(&mut ack)).await??;ensure!(ack==[2],"Получатель не готов");
+    let size=header.size;
+    let confirmed=AtomicBool::new(false);
+    let started=Instant::now();
+    let mut queued=progress::Meter::new(size);
+    queued.emit(0,"В очереди QUIC",false,report);
+    let sending=async {
+        let mut buf=vec![0;BUF];let mut left=size;let mut hash=blake3::Hasher::new();
+        while left>0{
+            let n=left.min(BUF as u64) as usize;
+            f.read_exact(&mut buf[..n]).await?;
+            hash.update(&buf[..n]);
+            timeout(IDLE,tx.write_all(&buf[..n])).await??;
+            left-=n as u64;
+            if !confirmed.load(Ordering::Relaxed)&&queued.due(){queued.emit(size-left,"В очереди QUIC (оценка)",false,report);}
+        }
+        ensure!(f.metadata().await?.len()==size,"Размер исходного файла изменился во время передачи");
+        timeout(IDLE,tx.write_all(hash.finalize().as_bytes())).await??;
+        tx.finish()?;
+        if !confirmed.load(Ordering::Relaxed){queued.emit(size,"Ожидаем подтверждение BLAKE3",false,report);}
+        Ok::<(),anyhow::Error>(())
+    };
+    // A new receiver sends marker 4 + u64 byte count. A legacy receiver ignores
+    // the optional header field and sends only marker 3, as before.
+    let receiving=async {
+        let mut meter=progress::Meter::new(size);
+        let mut last=0u64;
+        loop{
+            let mut marker=[0u8;1];rx.read_exact(&mut marker).await?;
+            match marker[0]{
+                3=>break,
+                4=>{
+                    let mut bytes=[0u8;8];rx.read_exact(&mut bytes).await?;
+                    let done=u64::from_be_bytes(bytes);
+                    ensure!(done>=last&&done<=size,"Некорректное подтверждение объёма");
+                    last=done;confirmed.store(true,Ordering::Relaxed);
+                    meter.emit(done,if done==size{"Получено; проверка BLAKE3 и запись"}else{"Подтверждено получателем"},false,report);
+                },
+                _=>bail!("Получатель не подтвердил целостность"),
+            }
+        }
+        Ok::<(),anyhow::Error>(())
+    };
+    tokio::pin!(sending,receiving);
+    tokio::select!{
+        r=&mut sending=>{r?;timeout(FINAL_ACK,&mut receiving).await.context("Истекло ожидание подтверждения целостности")??;},
+        r=&mut receiving=>{r?;sending.await?;}
+    }
+    progress::Meter::complete(size,started,report);
+    report(format!("Передано и проверено BLAKE3: {}",progress::format_bytes(size)));
+    Ok(())
+}
+async fn progress_ack(tx:&mut quinn::SendStream,done:u64)->Result<()>{
+    let mut message=[0u8;9];message[0]=4;message[1..].copy_from_slice(&done.to_be_bytes());
+    timeout(IDLE,tx.write_all(&message)).await??;Ok(())
+}
+fn verify_hash(expected:&[u8;32],actual:&blake3::Hash)->Result<()>{
+    ensure!(bool::from(expected.ct_eq(actual.as_bytes())),"Контрольная сумма не совпала");Ok(())
 }
 async fn receive_file(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,report:&Reporter)->Result<PathBuf>{
-    let mut len=[0u8;4];timeout(IDLE,rx.read_exact(&mut len)).await??;let len=u32::from_be_bytes(len) as usize;ensure!((1..=4096).contains(&len),"Неверный заголовок");let mut data=vec![0;len];timeout(IDLE,rx.read_exact(&mut data)).await??;let h:Header=serde_json::from_slice(&data)?;
+    let mut len=[0u8;4];timeout(IDLE,rx.read_exact(&mut len)).await??;let len=u32::from_be_bytes(len) as usize;
+    ensure!((1..=4096).contains(&len),"Неверный заголовок");let mut data=vec![0;len];timeout(IDLE,rx.read_exact(&mut data)).await??;let h:Header=serde_json::from_slice(&data)?;
     ensure!(dir.is_dir(),"Папка назначения не существует");let target=dir.join(safe_name(&h.name));ensure!(!target.exists(),"Файл назначения уже существует");
-    let temp=tempfile::NamedTempFile::new_in(dir)?;let mut f=tokio::fs::File::from_std(temp.reopen()?);
-    report(format!("Получаем {} ({} байт)",h.name,h.size));tx.write_all(&[2]).await?;
-    let mut buf=vec![0;BUF];let mut left=h.size;let mut hash=blake3::Hasher::new();let mut last=Instant::now();
-    while left>0 {let n=left.min(BUF as u64) as usize;timeout(IDLE,rx.read_exact(&mut buf[..n])).await??;f.write_all(&buf[..n]).await?;hash.update(&buf[..n]);left-=n as u64;if last.elapsed()>=Duration::from_millis(250){report(format!("Получено: {} / {} байт",h.size-left,h.size));last=Instant::now();}}
-    let mut expected=[0u8;32];timeout(IDLE,rx.read_exact(&mut expected)).await??;ensure!(bool::from(expected.ct_eq(hash.finalize().as_bytes())),"Контрольная сумма не совпала");let mut extra=[0];ensure!(timeout(IDLE,rx.read(&mut extra)).await??.is_none(),"Лишние данные в потоке");
-    f.flush().await?;f.sync_all().await?;drop(f);temp.persist_noclobber(&target).map_err(|e|e.error)?;tx.write_all(&[3]).await?;report(format!("Получено и проверено: {} байт",h.size));Ok(target)
+    let temp=tempfile::NamedTempFile::new_in(dir)?;let mut f=tokio::fs::File::from_std(temp.reopen()?);f.set_max_buf_size(BUF);
+    report(format!("Получаем {} ({})",h.name,progress::format_bytes(h.size)));
+    tx.write_all(&[2]).await?;
+    let started=Instant::now();let mut meter=progress::Meter::new(h.size);
+    meter.emit(0,"Получение",false,report);
+    if h.progress{progress_ack(tx,0).await?;}
+    let mut buf=vec![0;BUF];let mut left=h.size;let mut hash=blake3::Hasher::new();
+    while left>0{
+        let n=left.min(BUF as u64) as usize;
+        timeout(IDLE,rx.read_exact(&mut buf[..n])).await??;
+        f.write_all(&buf[..n]).await?;hash.update(&buf[..n]);left-=n as u64;
+        if meter.due()&&left>0{
+            let done=h.size-left;
+            meter.emit(done,"Получение",false,report);
+            if h.progress{progress_ack(tx,done).await?;}
+        }
+    }
+    meter.emit(h.size,"Проверка BLAKE3 и сохранение",false,report);
+    if h.progress{progress_ack(tx,h.size).await?;}
+    let mut expected=[0u8;32];timeout(IDLE,rx.read_exact(&mut expected)).await??;
+    verify_hash(&expected,&hash.finalize())?;
+    let mut extra=[0];ensure!(timeout(IDLE,rx.read(&mut extra)).await??.is_none(),"Лишние данные в потоке");
+    f.flush().await?;f.sync_all().await?;ensure!(f.metadata().await?.len()==h.size,"Размер сохранённого файла не совпал");drop(f);
+    temp.persist_noclobber(&target).map_err(|e|e.error)?;
+    tx.write_all(&[3]).await?;
+    progress::Meter::complete(h.size,started,report);
+    report(format!("Получено и проверено BLAKE3: {}",progress::format_bytes(h.size)));
+    Ok(target)
+}
+#[cfg(test)]
+mod transfer_integrity_tests{
+    use super::*;
+    #[test]fn changed_byte_is_rejected(){let expected=*blake3::hash(b"original").as_bytes();assert!(verify_hash(&expected,&blake3::hash(b"original")).is_ok());assert!(verify_hash(&expected,&blake3::hash(b"originaL")).is_err());}
+    #[test]fn legacy_header_compatible(){let h:Header=serde_json::from_str(r#"{"name":"a","size":1}"#).unwrap();assert!(!h.progress);}
 }
 fn stun_binding(socket:&UdpSocket,server:SocketAddr)->Result<SocketAddr>{
     let mut request=[0u8;20];request[..2].copy_from_slice(&1u16.to_be_bytes());request[4..8].copy_from_slice(&0x2112a442u32.to_be_bytes());OsRng.fill_bytes(&mut request[8..]);
