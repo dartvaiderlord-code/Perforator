@@ -3,6 +3,11 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
+import java.security.MessageDigest;
 import android.content.Intent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -26,7 +31,7 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     static { System.loadLibrary("perforator_core"); }
     private static native String nativeCreate(int role,int ipv6,int port,String manual,String stun,int router,int predict,int mode,String limit,int megabytes);
-    private static native String nativeRun(String peer,String path,String scheduled,int mode,String limit,int megabytes);
+    private static native String nativeRun(String peer,String path,String scheduled,int mode,String limit,int megabytes,int fd);
     private static native String nativeContacts(String path);
     private static native String nativeValidateSpeed(int mode,String limit,int unit);
     private static native void nativeDiscard();
@@ -40,13 +45,14 @@ public class MainActivity extends Activity {
     private static native String nativeValidateInvite(String text,int role);
     private static native String nativeValidateTime(String scheduled);
     private static native void nativeCancel();
+    private static native void nativeArmCancel();
     private static native String nativeStatus();
     private static native String nativeProgress();
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private final Handler handler=new Handler(Looper.getMainLooper());
     private LinearLayout root,advanced; private EditText port,manual,stun,peer,scheduled; private CheckBox ipv6,openRouter,predict; private RadioGroup roles; private Spinner speedMode,speedUnit; private EditText speedLimit; private Button contactsButton; private String activeContact="",contactNick="",avatarContact="";
     private TextView status,fileLabel,progressLabel; private ProgressBar progressBar; private Button create,save,copy,load,pick,start,cancel,export,showQr,saveQr,scanQr,loadQr;
-    private String own=""; private File selected,received; private boolean busy=false,transferring=false; private int role=0;
+    private String own=""; private Uri selected; private String selectedName=""; private File received; private Button storageButton; private boolean busy=false,transferring=false; private int role=0;
     private static final int PICK_FILE=1, LOAD_CONFIG=2, SAVE_CONFIG=3, EXPORT_FILE=4, SAVE_QR=5, LOAD_QR=6, SCAN_QR=7, PICK_AVATAR=8, CAMERA_PERMISSION=101;
     private int dp(int x){return (int)(x*getResources().getDisplayMetrics().density);}
     private TextView label(String t){TextView v=new TextView(this);v.setText(t);v.setTextSize(15);v.setPadding(0,dp(6),0,dp(4));root.addView(v);return v;}
@@ -54,8 +60,8 @@ public class MainActivity extends Activity {
     private Button button(String text,Runnable action){Button b=new Button(this);b.setText(text);b.setAllCaps(false);b.setOnClickListener(v->action.run());root.addView(b);return b;}
     @Override public void onCreate(Bundle b){super.onCreate(b);LinearLayout screen=new LinearLayout(this);screen.setOrientation(LinearLayout.VERTICAL);ScrollView scroll=new ScrollView(this);root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(20),dp(20),dp(20),dp(24));scroll.addView(root);screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1f));setContentView(screen);
         TextView title=label("Перфоратор");title.setTextSize(28);label("Прямая зашифрованная передача · без ретрансляторов");
-        roles=new RadioGroup(this);roles.setOrientation(RadioGroup.HORIZONTAL);RadioButton s=new RadioButton(this);s.setText("Отправить");s.setId(View.generateViewId());roles.addView(s);RadioButton r=new RadioButton(this);r.setText("Получить");r.setId(View.generateViewId());roles.addView(r);root.addView(roles);roles.check(s.getId());roles.setOnCheckedChangeListener((g,id)->{role=id==s.getId()?0:1;nativeDiscard();own="";activeContact="";contactNick="";peer.setText("");if(selected!=null){selected.delete();selected.getParentFile().delete();}selected=null;fileLabel.setText(role==0?"Файл не выбран":"Сохранение в папку приложения");refresh();});
-        contactsButton=button("Книга контактов",this::showContacts);
+        roles=new RadioGroup(this);roles.setOrientation(RadioGroup.HORIZONTAL);RadioButton s=new RadioButton(this);s.setText("Отправить");s.setId(View.generateViewId());roles.addView(s);RadioButton r=new RadioButton(this);r.setText("Получить");r.setId(View.generateViewId());roles.addView(r);root.addView(roles);roles.check(s.getId());roles.setOnCheckedChangeListener((g,id)->{role=id==s.getId()?0:1;nativeDiscard();own="";activeContact="";contactNick="";peer.setText("");selected=null;selectedName="";fileLabel.setText(role==0?"Файл не выбран":"Сохранение в папку приложения");refresh();});
+        contactsButton=button("Книга контактов",this::showContacts);storageButton=button("Хранилище и незавершённые загрузки",this::showStorage);
         label("Режим передачи (у отправителя)");
         speedMode=new Spinner(this);speedMode.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Стабильность","Автоматический","Максимальная скорость"}));root.addView(speedMode);
         label("Лимит (0 или пусто — без ограничения)");speedLimit=edit("Например, 80","",false);speedLimit.setInputType(android.text.InputType.TYPE_CLASS_NUMBER|android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
@@ -73,11 +79,84 @@ public class MainActivity extends Activity {
         progressBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progressBar.setMax(1000);root.addView(progressBar);progressBar.setVisibility(View.GONE);
         progressLabel=label("");progressLabel.setVisibility(View.GONE);
         cancel=button("Отменить передачу",()->{nativeCancel();status.setText("Отмена…");});root=content;
-        refresh();handler.post(new Runnable(){public void run(){if(transferring){String v=nativeStatus();if(v!=null&&!v.isEmpty())status.setText(v);updateProgress();}handler.postDelayed(this,transferring?500:1000);}});
+        refresh();worker.execute(this::cleanLegacyCache);handler.post(new Runnable(){public void run(){if(transferring){String v=nativeStatus();if(v!=null&&!v.isEmpty())status.setText(v);updateProgress();}handler.postDelayed(this,transferring?500:1000);}});
     }
-    private void refresh(){boolean ready=!busy;for(int i=0;i<roles.getChildCount();i++)roles.getChildAt(i).setEnabled(ready);ipv6.setEnabled(ready&&own.isEmpty());openRouter.setEnabled(ready&&own.isEmpty());predict.setEnabled(ready&&own.isEmpty());speedMode.setEnabled(ready);speedUnit.setEnabled(ready);speedLimit.setEnabled(ready);contactsButton.setEnabled(ready);scheduled.setEnabled(ready);port.setEnabled(ready&&own.isEmpty());manual.setEnabled(ready&&own.isEmpty());stun.setEnabled(ready&&own.isEmpty());create.setEnabled(ready);showQr.setEnabled(ready&&!own.isEmpty());saveQr.setEnabled(ready&&!own.isEmpty());scanQr.setEnabled(ready);loadQr.setEnabled(ready);save.setEnabled(ready&&!own.isEmpty());copy.setEnabled(ready&&!own.isEmpty());load.setEnabled(ready);peer.setEnabled(ready);pick.setVisibility(role==0?View.VISIBLE:View.GONE);pick.setEnabled(ready);start.setEnabled(ready&&!own.isEmpty()&&(role==1||selected!=null));cancel.setEnabled(transferring);cancel.setVisibility(transferring?View.VISIBLE:View.GONE);export.setVisibility(received==null?View.GONE:View.VISIBLE);export.setEnabled(ready&&received!=null);if(busy||!own.isEmpty())getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}
+    private void refresh(){boolean ready=!busy;for(int i=0;i<roles.getChildCount();i++)roles.getChildAt(i).setEnabled(ready);ipv6.setEnabled(ready&&own.isEmpty());openRouter.setEnabled(ready&&own.isEmpty());predict.setEnabled(ready&&own.isEmpty());speedMode.setEnabled(ready);speedUnit.setEnabled(ready);speedLimit.setEnabled(ready);contactsButton.setEnabled(ready);storageButton.setEnabled(ready);scheduled.setEnabled(ready);port.setEnabled(ready&&own.isEmpty());manual.setEnabled(ready&&own.isEmpty());stun.setEnabled(ready&&own.isEmpty());create.setEnabled(ready);showQr.setEnabled(ready&&!own.isEmpty());saveQr.setEnabled(ready&&!own.isEmpty());scanQr.setEnabled(ready);loadQr.setEnabled(ready);save.setEnabled(ready&&!own.isEmpty());copy.setEnabled(ready&&!own.isEmpty());load.setEnabled(ready);peer.setEnabled(ready);pick.setVisibility(role==0?View.VISIBLE:View.GONE);pick.setEnabled(ready);start.setEnabled(ready&&!own.isEmpty()&&(role==1||selected!=null));cancel.setEnabled(transferring);cancel.setVisibility(transferring?View.VISIBLE:View.GONE);export.setVisibility(received==null?View.GONE:View.VISIBLE);export.setEnabled(ready&&received!=null);if(busy||!own.isEmpty())getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}
     private void prepare(){if(!validSpeed())return;int p;try{p=Integer.parseInt(port.getText().toString());if(p<0||p>65535)throw new NumberFormatException();}catch(Exception e){status.setText("Неверный порт");return;}final int rr=role,v6=ipv6.isChecked()?1:0,router=openRouter.isChecked()?1:0,guess=predict.isChecked()?1:0,mode=speedMode.getSelectedItemPosition(),unit=speedUnit.getSelectedItemPosition();final String limit=speedLimit.getText().toString();String m=manual.getText().toString(),st=stun.getText().toString();own="";activeContact="";contactNick="";hideProgress();busy=true;refresh();status.setText("Создание приглашения…");worker.execute(()->{String v=nativeCreate(rr,v6,p,m,st,router,guess,mode,limit,unit);runOnUiThread(()->{busy=false;if(v==null||v.startsWith("ERROR:"))status.setText(v==null?"Ошибка JNI":v);else{own=v;status.setText("Приглашение готово. Не закрывайте приложение.\n"+nativeStatus());}refresh();});});}
-    private void transfer(){if(!validSpeed())return;String when=scheduled.getText().toString();String validation=nativeValidateTime(when);if(validation==null||!validation.isEmpty()){status.setText(validation==null?"Ошибка времени":validation);return;}String p=peer.getText().toString();if(p.trim().isEmpty()){status.setText("Откройте приглашение второго устройства");return;}int rr=role;final int mode=speedMode.getSelectedItemPosition(),unit=speedUnit.getSelectedItemPosition();final String limit=speedLimit.getText().toString();File dest=rr==0?selected:new File(getExternalFilesDir(null)==null?getFilesDir():getExternalFilesDir(null),"received");if(rr==1&&!dest.isDirectory()&&!dest.mkdirs()){status.setText("Не удалось создать папку");return;}own="";hideProgress();busy=true;transferring=true;refresh();status.setText("Подключение…");worker.execute(()->{String v=nativeRun(p,dest.getAbsolutePath(),when,mode,limit,unit);runOnUiThread(()->{busy=false;transferring=false;updateProgress();if(v==null||v.startsWith("ERROR:"))status.setText(v==null?"Ошибка JNI":v);else{if(rr==1)received=new File(v);else if(selected!=null){selected.delete();selected.getParentFile().delete();selected=null;fileLabel.setText("Файл не выбран");}status.setText("Готово: "+v+(rr==1?"\nНажмите кнопку сохранения, чтобы экспортировать файл.":""));}refresh();});});}
+    private void transfer(){if(!validSpeed())return;String when=scheduled.getText().toString();String validation=nativeValidateTime(when);if(validation==null||!validation.isEmpty()){status.setText(validation==null?"Ошибка времени":validation);return;}String p=peer.getText().toString();if(p.trim().isEmpty()){status.setText("Откройте приглашение второго устройства");return;}int rr=role;final int mode=speedMode.getSelectedItemPosition(),unit=speedUnit.getSelectedItemPosition();final String limit=speedLimit.getText().toString();final Uri sourceUri=selected;final String sourceName=selectedName;File dest=receivedDir();if(rr==1&&!dest.isDirectory()&&!dest.mkdirs()){status.setText("Не удалось создать папку");return;}own="";hideProgress();busy=true;transferring=true;nativeArmCancel();refresh();status.setText("Подключение…");worker.execute(()->{
+        String result;
+        try{
+            if(rr==0){
+                try(ParcelFileDescriptor fd=getContentResolver().openFileDescriptor(sourceUri,"r")){
+                    checkSource(fd);
+                    result=nativeRun(p,sourceName,when,mode,limit,unit,fd.getFd());
+                }
+            }else result=nativeRun(p,dest.getAbsolutePath(),when,mode,limit,unit,-1);
+        }catch(Exception e){result="ERROR: "+e.getMessage();}
+        final String v=result;runOnUiThread(()->{busy=false;transferring=false;updateProgress();if(v==null||v.startsWith("ERROR:"))status.setText(v==null?"Ошибка JNI":v);else{if(rr==1)received=new File(v);else if(selected!=null){selected=null;selectedName="";fileLabel.setText("Файл не выбран");}status.setText("Готово: "+v+(rr==1?"\nНажмите кнопку сохранения, чтобы экспортировать файл.":""));}refresh();});});}
+    private long checkSource(ParcelFileDescriptor fd)throws Exception{
+        if(fd==null)throw new IOException("Не удалось открыть источник");
+        StructStat st=Os.fstat(fd.getFileDescriptor());
+        if(!OsConstants.S_ISREG(st.st_mode)||st.st_size<0)throw new IOException("Источник не поддерживает прямое чтение. Сначала сохраните файл локально через файловый менеджер.");
+        try{Os.lseek(fd.getFileDescriptor(),0,OsConstants.SEEK_SET);}
+        catch(Exception e){throw new IOException("Источник не поддерживает перемотку для докачки. Сначала сохраните его локально.",e);}
+        return st.st_size;
+    }
+    private File receivedDir(){File base=getExternalFilesDir(null);return new File(base==null?getFilesDir():base,"received");}
+    private void cleanLegacyCache(){
+        File[] dirs=getCacheDir().listFiles();if(dirs==null)return;
+        for(File d:dirs){
+            if(!d.getName().startsWith("outgoing-")||Files.isSymbolicLink(d.toPath())||!d.isDirectory())continue;
+            File[] files=d.listFiles();if(files==null)continue;
+            for(File f:files)if(Files.isSymbolicLink(f.toPath())||f.isFile())f.delete();
+            d.delete();
+        }
+    }
+    private void exportVerified(File source,Uri uri)throws Exception{
+        long size=source.length();
+        MessageDigest expected=MessageDigest.getInstance("SHA-256");
+        try(ParcelFileDescriptor pfd=getContentResolver().openFileDescriptor(uri,"rw")){
+            if(pfd==null)throw new IOException("Не удалось открыть назначение");
+            StructStat src=Os.stat(source.getAbsolutePath()),dst=Os.fstat(pfd.getFileDescriptor());
+            if(src.st_dev==dst.st_dev&&src.st_ino==dst.st_ino)throw new IOException("Нельзя экспортировать файл в него самого");
+            if(!OsConstants.S_ISREG(dst.st_mode))throw new IOException("Назначение не поддерживает проверяемую запись");
+            Os.ftruncate(pfd.getFileDescriptor(),0);Os.lseek(pfd.getFileDescriptor(),0,OsConstants.SEEK_SET);
+            try(InputStream in=new FileInputStream(source);FileOutputStream out=new ParcelFileDescriptor.AutoCloseOutputStream(pfd.dup())){
+                byte[] buf=new byte[256*1024];long copied=0;int n;
+                while((n=in.read(buf))!=-1){out.write(buf,0,n);expected.update(buf,0,n);copied+=n;}
+                out.flush();out.getFD().sync();
+                if(copied!=size||source.length()!=size)throw new IOException("Размер исходника изменился");
+            }
+        }
+        MessageDigest actual=MessageDigest.getInstance("SHA-256");long read=0;
+        try(InputStream in=getContentResolver().openInputStream(uri)){
+            if(in==null)throw new IOException("Не удалось повторно прочитать экспортированный файл");
+            byte[] buf=new byte[256*1024];int n;while((n=in.read(buf))!=-1){actual.update(buf,0,n);read+=n;}
+        }
+        if(read!=size||!MessageDigest.isEqual(expected.digest(),actual.digest()))throw new IOException("Экспорт не прошёл проверку SHA-256; внутренняя копия сохранена");
+        if(!source.delete())throw new IOException("Экспорт проверен, но внутренняя копия не удалена");
+    }
+    private void showStorage(){
+        File[] files=receivedDir().listFiles();
+        if(files==null)files=new File[0];
+        java.util.ArrayList<File> entries=new java.util.ArrayList<>();
+        long partial=0,complete=0;
+        for(File f:files){
+            if(!f.isFile()||Files.isSymbolicLink(f.toPath())||f.getName().matches("\\.perforator-[0-9a-f]{64}\\.lock"))continue;
+            entries.add(f);if(f.getName().matches("\\.perforator-[0-9a-f]{64}\\.part"))partial+=f.length();else complete+=f.length();
+        }
+        LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(14),dp(10),dp(14),dp(10));
+        TextView summary=new TextView(this);summary.setText("Незавершённые: "+formatSize(partial)+"\nГотовые внутри приложения: "+formatSize(complete)+"\nОтправитель: без дополнительной копии.\nДля докачки выберите исходник у отправителя и тот же контакт.");panel.addView(summary);
+        ScrollView scroll=new ScrollView(this);scroll.addView(panel);
+        android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(this).setTitle("Хранилище").setView(scroll).setNegativeButton("Закрыть",null).create();
+        for(File f:entries){
+            boolean isPart=f.getName().matches("\\.perforator-[0-9a-f]{64}\\.part");
+            TextView t=new TextView(this);t.setText((isPart?"Незавершённый файл · ":"")+formatSize(f.length())+"\n"+f.getName());panel.addView(t);
+            if(!isPart){Button ex=new Button(this);ex.setText("Экспортировать");ex.setOnClickListener(v->{dialog.dismiss();received=f;refresh();document(Intent.ACTION_CREATE_DOCUMENT,EXPORT_FILE,f.getName());});panel.addView(ex);}
+            Button del=new Button(this);del.setText("Удалить");del.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Удалить файл из хранилища?").setMessage(isPart?"Докачка этих данных станет невозможной.":"Внутренний файл будет удалён.").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,y)->{if(f.delete()){if(f.equals(received))received=null;status.setText("Файл удалён");}else status.setText("Не удалось удалить файл");dialog.dismiss();refresh();}).show());panel.addView(del);
+        }
+        dialog.show();
+    }
     private boolean validSpeed(){String v=nativeValidateSpeed(speedMode.getSelectedItemPosition(),speedLimit.getText().toString(),speedUnit.getSelectedItemPosition());if(v==null||!v.isEmpty()){status.setText(v==null?"Ошибка лимита":v);return false;}return true;}
     private String bookPath(){return new File(new File(getFilesDir(),"contacts"),"contacts.json").getAbsolutePath();}
     private boolean failed(String v){return v==null||v.startsWith("ERROR:");}
@@ -197,7 +276,12 @@ public class MainActivity extends Activity {
     private String displayName(Uri u){try(Cursor c=getContentResolver().query(u,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst()){String s=c.getString(0);if(s!=null)return s.replaceAll("[\\\\/\\p{Cntrl}]","_");}}catch(Exception ignored){}return "file";}
     private void copyStream(InputStream in,OutputStream out)throws IOException{if(in==null||out==null)throw new IOException("Не удалось открыть файл");byte[] b=new byte[128*1024];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==SCAN_QR){if(result==RESULT_OK&&data!=null){String value=data.getStringExtra(QrScannerActivity.EXTRA_QR);if(value!=null)applyQr(value);}else if(data!=null&&data.hasExtra(QrScannerActivity.EXTRA_ERROR)){status.setText(data.getStringExtra(QrScannerActivity.EXTRA_ERROR));}return;}if(result!=RESULT_OK||data==null||data.getData()==null)return;Uri u=data.getData();String snapshot=own;final int rr=role;File f=received;busy=true;refresh();status.setText("Работа с файлом…");worker.execute(()->{try{
-        if(request==PICK_FILE){String name=displayName(u);if(name.isEmpty()||name.equals(".")||name.equals(".."))name="file";File dir=Files.createTempDirectory(getCacheDir().toPath(),"outgoing-").toFile();File out=new File(dir,name);try(InputStream in=getContentResolver().openInputStream(u);OutputStream os=new FileOutputStream(out)){copyStream(in,os);}catch(Exception e){out.delete();dir.delete();throw e;}runOnUiThread(()->{if(selected!=null){File old=selected;old.delete();old.getParentFile().delete();}selected=out;fileLabel.setText(out.getName()+" · "+formatSize(out.length()));});}
+        if(request==PICK_FILE){
+            String name=displayName(u);if(name.isEmpty()||name.equals(".")||name.equals(".."))name="file";
+            final String chosenName=name;final long size;
+            try(ParcelFileDescriptor fd=getContentResolver().openFileDescriptor(u,"r")){size=checkSource(fd);}
+            runOnUiThread(()->{selected=u;selectedName=chosenName;fileLabel.setText(chosenName+" · "+formatSize(size)+"\nПрямое чтение, без копии");});
+        }
         else if(request==LOAD_CONFIG){try(InputStream in=getContentResolver().openInputStream(u);ByteArrayOutputStream out=new ByteArrayOutputStream()){if(in==null)throw new IOException("Файл не открыт");byte[] buf=new byte[2048];int n;while((n=in.read(buf))!=-1){if(out.size()+n>16384)throw new IOException("Слишком большой файл соединения");out.write(buf,0,n);}String v=new String(out.toByteArray(),StandardCharsets.UTF_8);runOnUiThread(()->peer.setText(v));}}
         else if(request==PICK_AVATAR){
             File tmp=File.createTempFile("avatar-",".img",getCacheDir());
@@ -226,8 +310,12 @@ public class MainActivity extends Activity {
             try(OutputStream os=getContentResolver().openOutputStream(u,"wt")){if(os==null)throw new IOException("Файл не открыт");os.write(Base64.decode(encoded,Base64.DEFAULT));}
         }
         else if(request==SAVE_CONFIG){try(OutputStream os=getContentResolver().openOutputStream(u,"wt")){if(os==null)throw new IOException("Файл не открыт");os.write(snapshot.getBytes(StandardCharsets.UTF_8));}}
-        else if(request==EXPORT_FILE){try(InputStream in=new FileInputStream(f);OutputStream os=getContentResolver().openOutputStream(u,"wt")){copyStream(in,os);}}
-        runOnUiThread(()->{busy=false;status.setText(request==LOAD_QR?"QR прочитан. Приглашение импортировано.":request==SAVE_QR?"QR сохранён":request==PICK_AVATAR?"Аватар сохранён":"Готово");refresh();});
+        else if(request==EXPORT_FILE){
+            if(f==null||!f.isFile())throw new IOException("Полученный файл не найден");
+            exportVerified(f,u);
+            runOnUiThread(()->{if(f.equals(received))received=null;});
+        }
+        runOnUiThread(()->{busy=false;status.setText(request==LOAD_QR?"QR прочитан. Приглашение импортировано.":request==SAVE_QR?"QR сохранён":request==PICK_AVATAR?"Аватар сохранён":request==EXPORT_FILE?"Экспорт проверен; внутренняя копия удалена":"Готово");refresh();});
     }catch(Exception e){runOnUiThread(()->{busy=false;status.setText("Ошибка: "+e);refresh();});}});}
     @Override protected void onDestroy(){handler.removeCallbacksAndMessages(null);nativeCancel();worker.shutdown();super.onDestroy();}
 }

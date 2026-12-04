@@ -3,6 +3,7 @@ use jni::{JNIEnv, objects::{JClass,JString}, sys::{jint,jstring}};
 use std::sync::Mutex;
 static SESSION:Mutex<Option<Session>>=Mutex::new(None);
 static CANCEL:Mutex<Option<Arc<AtomicBool>>>=Mutex::new(None);
+static CANCEL_REQUESTED:AtomicBool=AtomicBool::new(false);
 static STATUS:Mutex<String>=Mutex::new(String::new());
 static LOG:Mutex<Vec<String>>=Mutex::new(Vec::new());
 static PROGRESS:Mutex<String>=Mutex::new(String::new());
@@ -12,10 +13,19 @@ fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeCreate(mut env:JNIEnv,_:JClass,role:jint,ipv6:jint,port:jint,manual:JString,stun:JString,router:jint,predict:jint,mode:jint,limit:JString,megabytes:jint)->jstring{
     let r=(||{ensure!((0..=65535).contains(&port),"Неверный порт");ensure!(CANCEL.lock().unwrap().is_none(),"Передача уже идёт");let m=input(&mut env,&manual)?;let s=input(&mut env,&stun)?;let speed=SpeedSettings::parse(SpeedMode::from_index(mode),&input(&mut env,&limit)?,megabytes!=0)?;let mut session=SESSION.lock().unwrap();*session=None;let mut new=Session::create_with_options(if role==0{Role::Send}else{Role::Receive},ipv6!=0,port as u16,&m,&s,router!=0,predict!=0)?;new.set_speed(speed)?;let config=new.configuration()?;LOG.lock().unwrap().clear();PROGRESS.lock().unwrap().clear();record(new.diagnosis().to_owned());*session=Some(new);Ok(config)})();output(&mut env,r)
 }
-#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeRun(mut env:JNIEnv,_:JClass,peer:JString,path:JString,scheduled:JString,mode:jint,limit:JString,megabytes:jint)->jstring{
-    let r=(||{let p=input(&mut env,&peer)?;let path=input(&mut env,&path)?;let when=input(&mut env,&scheduled)?;scheduled_time(&when)?;let speed=SpeedSettings::parse(SpeedMode::from_index(mode),&input(&mut env,&limit)?,megabytes!=0)?;let mut slot=CANCEL.lock().unwrap();ensure!(slot.is_none(),"Передача уже идёт");let mut session=SESSION.lock().unwrap().take().context("Сначала создайте приглашение")?;session.set_speed(speed)?;let cancel=Arc::new(AtomicBool::new(false));*slot=Some(cancel.clone());*PROGRESS.lock().unwrap()=String::new();*STATUS.lock().unwrap()="Подключение…".into();drop(slot);let result=session.run_scheduled(&p,Path::new(&path),cancel,&record,&when);*CANCEL.lock().unwrap()=None;if let Err(e)=&result{let mut raw=PROGRESS.lock().unwrap();if let Ok(mut p)=serde_json::from_str::<progress::Progress>(&raw){p.interrupted();*raw=serde_json::to_string(&p).unwrap_or_default();}drop(raw);record(format!("Ошибка: {e:#}"));}Ok(result?.to_string_lossy().into_owned())})();output(&mut env,r)
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeRun(mut env:JNIEnv,_:JClass,peer:JString,path:JString,scheduled:JString,mode:jint,limit:JString,megabytes:jint,fd:jint)->jstring{
+    let r=(||{let p=input(&mut env,&peer)?;let path=input(&mut env,&path)?;let when=input(&mut env,&scheduled)?;scheduled_time(&when)?;let speed=SpeedSettings::parse(SpeedMode::from_index(mode),&input(&mut env,&limit)?,megabytes!=0)?;let mut slot=CANCEL.lock().unwrap();ensure!(slot.is_none(),"Передача уже идёт");let mut session=SESSION.lock().unwrap().take().context("Сначала создайте приглашение")?;session.set_speed(speed)?;if session.invite.role==Role::Send{
+        use std::os::fd::BorrowedFd;
+        ensure!(fd>=0,"Не открыт исходный файл");
+        // Java owns the descriptor throughout JNI. Duplicate it.
+        let borrowed=unsafe{BorrowedFd::borrow_raw(fd)};
+        let file=std::fs::File::from(borrowed.try_clone_to_owned()?);
+        ensure!(file.metadata()?.is_file(),"Источник не является обычным файлом");
+        session.android_source=Some(file);
+    }
+    let cancel=Arc::new(AtomicBool::new(CANCEL_REQUESTED.load(Ordering::Acquire)));*slot=Some(cancel.clone());*PROGRESS.lock().unwrap()=String::new();*STATUS.lock().unwrap()="Подключение…".into();drop(slot);let result=session.run_scheduled(&p,Path::new(&path),cancel,&record,&when);*CANCEL.lock().unwrap()=None;if let Err(e)=&result{let mut raw=PROGRESS.lock().unwrap();if let Ok(mut p)=serde_json::from_str::<progress::Progress>(&raw){p.interrupted();*raw=serde_json::to_string(&p).unwrap_or_default();}drop(raw);record(format!("Ошибка: {e:#}"));}Ok(result?.to_string_lossy().into_owned())})();output(&mut env,r)
 }
-#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeCancel(_:JNIEnv,_:JClass){if let Some(c)=CANCEL.lock().unwrap().as_ref(){c.store(true,Ordering::Relaxed);}}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeCancel(_:JNIEnv,_:JClass){CANCEL_REQUESTED.store(true,Ordering::Release);if let Some(c)=CANCEL.lock().unwrap().as_ref(){c.store(true,Ordering::Relaxed);}}
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeStatus(mut env:JNIEnv,_:JClass)->jstring{let s=STATUS.lock().unwrap().clone();output(&mut env,Ok(s))}
 
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeLog(mut env:JNIEnv,_:JClass)->jstring{let s=LOG.lock().unwrap().join("\n");output(&mut env,Ok(s))}
@@ -72,3 +82,5 @@ fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeDiscard(_:JNIEnv,_:JClass){
     if CANCEL.lock().unwrap().is_none(){*SESSION.lock().unwrap()=None;}
 }
+
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeArmCancel(_:JNIEnv,_:JClass){CANCEL_REQUESTED.store(false,Ordering::Release);}

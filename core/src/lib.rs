@@ -30,7 +30,7 @@ pub enum Role { Send, Receive }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invite { version: u8, role: Role, token: String, candidates: Vec<SocketAddr>, certificate: Option<String> }
-pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String, speed: SpeedSettings, contact: Option<(PathBuf,String)>, #[cfg(test)] interrupt_after:Option<u64> }
+pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String, speed: SpeedSettings, contact: Option<(PathBuf,String)>, #[cfg(target_os="android")] android_source:Option<std::fs::File>, #[cfg(test)] interrupt_after:Option<u64> }
 pub type Reporter = dyn Fn(String) + Send + Sync;
 fn token() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); STANDARD.encode(b) }
 fn valid_addr(a: SocketAddr) -> bool {
@@ -107,7 +107,7 @@ impl Session {
         // Both sides have a certificate so a saved contact can reverse direction.
         let cert=rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
         let (certificate,secret_key)=(Some(STANDARD.encode(cert.cert.der())),Some(cert.key_pair.serialize_der()));
-        Ok(Self{socket,mode,invite:Invite{version:4,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis,speed:SpeedSettings::default(),contact:None,#[cfg(test)] interrupt_after:None})
+        Ok(Self{socket,mode,invite:Invite{version:4,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis,speed:SpeedSettings::default(),contact:None,#[cfg(target_os="android")] android_source:None,#[cfg(test)] interrupt_after:None})
     }
     pub fn set_bbr(&mut self,enabled:bool){self.speed.mode=if enabled{SpeedMode::Fast}else{SpeedMode::Stable};}
     pub fn set_adaptive(&mut self,enabled:bool){if enabled{self.speed.mode=SpeedMode::Auto;}}
@@ -146,7 +146,13 @@ impl Session {
     }
     async fn transfer(self, peer:Invite, mut peers:Vec<SocketAddr>, path:&Path, report:&Reporter)->Result<PathBuf>{
         let role=self.invite.role;
-        let source=if role==Role::Send{Some(resume::Source::prepare(path,report).await?)}else{None};
+        let source=if role==Role::Send{
+            #[cfg(target_os="android")]
+            let prepared=if let Some(file)=self.android_source.as_ref(){resume::Source::prepare_descriptor(path,file,report).await?}else{resume::Source::prepare(path,report).await?};
+            #[cfg(not(target_os="android"))]
+            let prepared=resume::Source::prepare(path,report).await?;
+            Some(prepared)
+        }else{None};
         report(format!("Проверка {} адресов (IPv4/IPv6, до 90 секунд)…",peers.len()));
         let learned=discover_peer(&self.socket,self.mode,role,&self.invite.token,&peer.token,&peers,report).await?;
         if let Some(addr)=learned { peers.retain(|a|*a!=addr); peers.insert(0,addr); }

@@ -18,13 +18,24 @@ fn disk<T,E:std::fmt::Display>(r:std::result::Result<T,E>,stage:&str)->Result<T>
 struct Manifest{name:String,size:u64,hash:[u8;32],blocks:u32}
 fn count(size:u64)->u64{size/BLOCK as u64+u64::from(size%BLOCK as u64!=0)}
 fn offset_valid(size:u64,offset:u64)->bool{offset<=size&&(offset==size||offset%BLOCK as u64==0)}
-pub(crate) struct Source{path:PathBuf,manifest:Manifest,hashes:Vec<[u8;32]>}
+pub(crate) struct Source{path:PathBuf,manifest:Manifest,hashes:Vec<[u8;32]>,#[cfg(target_os="android")] descriptor:Option<std::fs::File>}
 impl Source{
     pub async fn prepare(path:&Path,report:&Reporter)->Result<Self>{
-        let mut f=disk(tokio::fs::File::open(path).await,"Открытие исходника")?;
+        let f=disk(tokio::fs::File::open(path).await,"Открытие исходника")?;
+        Self::prepare_open(path,f,report).await
+    }
+    #[cfg(target_os="android")]
+    pub async fn prepare_descriptor(path:&Path,file:&std::fs::File,report:&Reporter)->Result<Self>{
+        let owned=disk(file.try_clone(),"Дублирование дескриптора")?;
+        let mut source=Self::prepare_open(path,tokio::fs::File::from_std(owned),report).await?;
+        source.descriptor=Some(disk(file.try_clone(),"Сохранение дескриптора")?);
+        Ok(source)
+    }
+    async fn prepare_open(path:&Path,mut f:tokio::fs::File,report:&Reporter)->Result<Self>{
         f.set_max_buf_size(BLOCK);
         let meta=disk(f.metadata().await,"Размер исходника")?;
         if !meta.is_file()||count(meta.len())>MAX_BLOCKS{return Err(fatal("Нужен обычный файл размером не более 4 ТиБ"));}
+        #[cfg(target_os="android")] disk(f.seek(SeekFrom::Start(0)).await,"Позиция исходника")?;
         let size=meta.len();let mut left=size;let mut full=blake3::Hasher::new();
         let mut hashes=Vec::with_capacity(count(size) as usize);let mut buf=vec![0;BLOCK];let mut last=Instant::now();
         report(format!("Подготовка исходника: BLAKE3 файла и блоков по 4 МиБ ({})",progress::format_bytes(size)));
@@ -35,7 +46,7 @@ impl Source{
             if last.elapsed()>=Duration::from_secs(1){report(format!("Подготовка: {} / {}",progress::format_bytes(size-left),progress::format_bytes(size)));last=Instant::now();}
         }
         if disk(f.metadata().await,"Размер исходника")?.len()!=size{return Err(fatal("Исходный файл изменился"));}
-        Ok(Self{path:path.to_path_buf(),manifest:Manifest{name:path.file_name().and_then(|x|x.to_str()).unwrap_or("file").into(),size,hash:*full.finalize().as_bytes(),blocks:hashes.len() as u32},hashes})
+        Ok(Self{path:path.to_path_buf(),manifest:Manifest{name:path.file_name().and_then(|x|x.to_str()).unwrap_or("file").into(),size,hash:*full.finalize().as_bytes(),blocks:hashes.len() as u32},hashes,#[cfg(target_os="android")] descriptor:None})
     }
 }
 async fn read_exact(rx:&mut quinn::RecvStream,mut data:&mut[u8])->Result<()>{
@@ -47,6 +58,11 @@ async fn read_exact(rx:&mut quinn::RecvStream,mut data:&mut[u8])->Result<()>{
 }
 pub(crate) async fn send(source:&Source,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,conn:&quinn::Connection,speed:SpeedSettings,failures:u32,report:&Reporter)->Result<Option<f64>>{
     let h=&source.manifest;
+    #[cfg(target_os="android")]
+    let mut f=if let Some(file)=source.descriptor.as_ref(){
+        tokio::fs::File::from_std(disk(file.try_clone(),"Дублирование дескриптора")?)
+    }else{disk(tokio::fs::File::open(&source.path).await,"Открытие исходника")?};
+    #[cfg(not(target_os="android"))]
     let mut f=disk(tokio::fs::File::open(&source.path).await,"Открытие исходника")?;
     f.set_max_buf_size(BLOCK);
     if disk(f.metadata().await,"Размер исходника")?.len()!=h.size{return Err(fatal("Исходный файл изменился; создайте новый сеанс"));}

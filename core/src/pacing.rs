@@ -19,7 +19,7 @@ impl Default for SpeedSettings{fn default()->Self{Self{mode:SpeedMode::Stable,li
 impl SpeedSettings{
     pub fn validate(self)->Result<()>{ensure!(self.limit_mbps.is_finite()&&(self.limit_mbps==0.0||(1.0..=10000.0).contains(&self.limit_mbps)),"Лимит: 0 (без ограничения) или 1–10000 Мбит/с");Ok(())}
     pub fn parse(mode:SpeedMode,text:&str,megabytes:bool)->Result<Self>{
-        let value=if text.trim().is_empty(){0.0}else{text.trim().replace(',','.').parse::<f64>().context("Неверный лимит скорости")?};
+        let value=if text.trim().is_empty(){0.0}else{text.trim().replace(',',".").parse::<f64>().context("Неверный лимит скорости")?};
         let settings=Self{mode,limit_mbps:if megabytes{value*8.0}else{value}};settings.validate()?;Ok(settings)
     }
     pub(crate) fn for_attempt(self,failures:u32)->Self{

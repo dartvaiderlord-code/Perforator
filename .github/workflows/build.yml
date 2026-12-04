@@ -9,6 +9,7 @@ permissions:
   contents: read
 jobs:
   windows:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[android-only]')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,5 +80,26 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: Perforator 0.9.0 alpha (build ${{ github.run_number }})
           files: release/*
+          prerelease: true
+          generate_release_notes: true
+
+  android-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[android-only]')
+    needs: [android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Perforator-Android
+          path: release
+      - run: mv release/app-debug.apk release/perforator-android.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.9.1-android-alpha-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Perforator 0.9.1 Android (build ${{ github.run_number }})
+          files: release/perforator-android.apk
           prerelease: true
           generate_release_notes: true
