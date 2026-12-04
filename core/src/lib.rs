@@ -18,7 +18,10 @@ const SERVER_NAME: &str = "perforator.invalid";
 const MAGIC: &[u8; 8] = b"PERFOR01";
 const IDLE: Duration = Duration::from_secs(30);
 const BUF: usize = 512 * 1024;
-const FINAL_ACK: Duration = Duration::from_secs(120);
+const FINAL_ACK: Duration = Duration::from_secs(180);
+// Bulk transfer timeout measures absence of progress, not time to finish a block.
+const DATA_STALL: Duration = Duration::from_secs(90);
+const CONNECTION_IDLE: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
 pub enum Role { Send, Receive }
@@ -198,9 +201,17 @@ impl Session {
         drop(guard);
         report(format!("Прямой защищённый канал: {}",normalize_addr(conn.remote_address())));
         let transfer_started=Instant::now();
-        let result=if role==Role::Send {send_file(path,&mut tx,&mut rx,&conn,self.adaptive,report).await?;path.to_path_buf()} else {receive_file(path,&mut tx,&mut rx,report).await?};
+        let result=if role==Role::Send {send_file(path,&mut tx,&mut rx,&conn,self.adaptive,report).await.map(|_|path.to_path_buf())} else {receive_file(path,&mut tx,&mut rx,report).await};
         let stats=conn.stats().path;
         report(format!("QUIC: RTT {:.1} мс, потеряно пакетов {}/{}, окно перегрузки {}",stats.rtt.as_secs_f64()*1000.0,stats.lost_packets,stats.sent_packets,progress::format_bytes(stats.cwnd)));
+        let result=match result{
+            Ok(path)=>path,
+            Err(e)=>{
+                report(format!("Передача прервана: {e:#}; QUIC close reason: {:?}",conn.close_reason()));
+                conn.close(1u32.into(),b"transfer failed");
+                return Err(e);
+            }
+        };
         if role==Role::Receive { tx.finish()?; } let _=timeout(Duration::from_secs(5),tx.stopped()).await;
         conn.close(0u32.into(),b"done"); let _=timeout(Duration::from_secs(5),endpoint.wait_idle()).await;
         report(format!("Сеанс завершён за {:.1} с",transfer_started.elapsed().as_secs_f64()));
@@ -209,7 +220,7 @@ impl Session {
 }
 fn transport(bbr:bool)->Result<quinn::TransportConfig>{
     let mut tr=quinn::TransportConfig::default();
-    tr.max_idle_timeout(Some(IDLE.try_into()?));
+    tr.max_idle_timeout(Some(CONNECTION_IDLE.try_into()?));
     tr.keep_alive_interval(Some(Duration::from_secs(5)));
     // Enough in-flight data for 100+ Mbit/s even on higher-RTT paths; bounded per connection.
     let window=if cfg!(target_os="android"){4*1024*1024u32}else{8*1024*1024u32};
@@ -228,6 +239,18 @@ fn safe_name(s:&str)->String {
     let s=s.trim_matches(|c|c==' '||c=='.');
     format!("PF_{}",if s.is_empty(){"file"}else{s})
 }
+// Quinn's write/read operations are partial. Refresh the deadline only after
+// bytes actually move, rather than after a full 512 KiB buffer completes.
+async fn write_data(tx:&mut quinn::SendStream,mut data:&[u8])->Result<()>{
+    while !data.is_empty(){
+        let n=timeout(DATA_STALL,tx.write(data)).await
+            .context("Отправка: 90 с без возможности записать данные в QUIC")?
+            .context("Отправка: ошибка потока QUIC")?;
+        ensure!(n>0,"Отправка: поток не принимает данные");
+        data=&data[n..];
+    }
+    Ok(())
+}
 async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,conn:&quinn::Connection,adaptive:bool,report:&Reporter)->Result<()> {
     let mut f=tokio::fs::File::open(path).await?;
     f.set_max_buf_size(BUF);
@@ -235,7 +258,7 @@ async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStrea
     let header=Header{name:path.file_name().and_then(|v|v.to_str()).unwrap_or("file").into(),size:meta.len(),progress:true};
     let data=serde_json::to_vec(&header)?;ensure!(data.len()<=4096,"Слишком длинное имя");
     tx.write_all(&(data.len() as u32).to_be_bytes()).await?;tx.write_all(&data).await?;
-    let mut ack=[0];timeout(IDLE,rx.read_exact(&mut ack)).await??;ensure!(ack==[2],"Получатель не готов");
+    let mut ack=[0];timeout(IDLE,rx.read_exact(&mut ack)).await.context("Ожидание готовности получателя (30 с)")?.context("Ответ получателя")?;ensure!(ack==[2],"Получатель не готов");
     let size=header.size;
     let confirmed=AtomicBool::new(false);
     let delivered=std::sync::atomic::AtomicU64::new(0);
@@ -253,14 +276,14 @@ async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStrea
             if let Some(pacer)=pacer.as_mut(){
                 for chunk in buf[..n].chunks(pacing::CHUNK){
                     pacer.wait(chunk.len(),conn,confirmed.load(Ordering::Relaxed),delivered.load(Ordering::Relaxed),report).await;
-                    timeout(IDLE,tx.write_all(chunk)).await??;
+                    write_data(tx,chunk).await.with_context(||format!("Сбой отправки около {}",progress::format_bytes(size-left)))?;
                 }
-            }else{timeout(IDLE,tx.write_all(&buf[..n])).await??;}
+            }else{write_data(tx,&buf[..n]).await.with_context(||format!("Сбой отправки около {}",progress::format_bytes(size-left)))?;}
             left-=n as u64;
             if !confirmed.load(Ordering::Relaxed)&&queued.due(){queued.emit(size-left,"В очереди QUIC (оценка)",false,report);}
         }
         ensure!(f.metadata().await?.len()==size,"Размер исходного файла изменился во время передачи");
-        timeout(IDLE,tx.write_all(hash.finalize().as_bytes())).await??;
+        write_data(tx,hash.finalize().as_bytes()).await.context("Отправка контрольной суммы BLAKE3")?;
         tx.finish()?;
         if !confirmed.load(Ordering::Relaxed){queued.emit(size,"Ожидаем подтверждение BLAKE3",false,report);}
         Ok::<(),anyhow::Error>(())
@@ -271,11 +294,11 @@ async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStrea
         let mut meter=progress::Meter::new(size);
         let mut last=0u64;
         loop{
-            let mut marker=[0u8;1];rx.read_exact(&mut marker).await?;
+            let mut marker=[0u8;1];rx.read_exact(&mut marker).await.context("Чтение подтверждения получателя")?;
             match marker[0]{
                 3=>break,
                 4=>{
-                    let mut bytes=[0u8;8];rx.read_exact(&mut bytes).await?;
+                    let mut bytes=[0u8;8];rx.read_exact(&mut bytes).await.context("Чтение подтверждённого объёма")?;
                     let done=u64::from_be_bytes(bytes);
                     ensure!(done>=last&&done<=size,"Некорректное подтверждение объёма");
                     last=done;delivered.store(done,Ordering::Relaxed);confirmed.store(true,Ordering::Relaxed);
@@ -297,7 +320,7 @@ async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStrea
 }
 async fn progress_ack(tx:&mut quinn::SendStream,done:u64)->Result<()>{
     let mut message=[0u8;9];message[0]=4;message[1..].copy_from_slice(&done.to_be_bytes());
-    timeout(IDLE,tx.write_all(&message)).await??;Ok(())
+    write_data(tx,&message).await.context("Отправка подтверждённого объёма")?;Ok(())
 }
 fn verify_hash(expected:&[u8;32],actual:&blake3::Hash)->Result<()>{
     ensure!(bool::from(expected.ct_eq(actual.as_bytes())),"Контрольная сумма не совпала");Ok(())
@@ -315,22 +338,33 @@ async fn receive_file(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStr
     let mut buf=vec![0;BUF];let mut left=h.size;let mut hash=blake3::Hasher::new();
     while left>0{
         let n=left.min(BUF as u64) as usize;
-        // Keep the read future alive across timer ticks; never restart a partial read.
-        {
-            let read=timeout(IDLE,rx.read_exact(&mut buf[..n]));
-            tokio::pin!(read);
-            loop {
-                tokio::select! {
-                    result=&mut read=>{result??;break;},
-                    _=tokio::time::sleep_until(meter.next_update())=>{
-                        let done=h.size-left;
-                        meter.emit(done,"Получение",false,report);
-                        if h.progress{progress_ack(tx,done).await?;}
+        let mut filled=0usize;
+        while filled<n{
+            // Pin each partial read across UI ticks. Timer events do not reset
+            // the stall timeout; actual newly received bytes do.
+            let count={
+                let read=timeout(DATA_STALL,rx.read(&mut buf[filled..n]));
+                tokio::pin!(read);
+                loop {
+                    tokio::select!{
+                        result=&mut read=>{
+                            let count=result.with_context(||format!("Приём: 90 с без новых данных (около {})",progress::format_bytes(h.size-left+filled as u64)))?
+                                .context("Приём: ошибка потока QUIC")?
+                                .context("Приём: поток завершён раньше заявленного размера")?;
+                            break count;
+                        },
+                        _=tokio::time::sleep_until(meter.next_update())=>{
+                            let done=h.size-left;
+                            meter.emit(done,"Получение",false,report);
+                            if h.progress{progress_ack(tx,done).await?;}
+                        }
                     }
                 }
-            }
+            };
+            ensure!(count>0,"Приём: пустой фрагмент данных");
+            filled+=count;
         }
-        f.write_all(&buf[..n]).await?;hash.update(&buf[..n]);left-=n as u64;
+        f.write_all(&buf[..n]).await.context("Запись на диск получателя")?;hash.update(&buf[..n]);left-=n as u64;
         if meter.due()&&left>0{
             let done=h.size-left;
             meter.emit(done,"Получение",false,report);
@@ -339,12 +373,12 @@ async fn receive_file(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStr
     }
     meter.emit(h.size,"Проверка BLAKE3 и сохранение",false,report);
     if h.progress{progress_ack(tx,h.size).await?;}
-    let mut expected=[0u8;32];timeout(IDLE,rx.read_exact(&mut expected)).await??;
+    let mut expected=[0u8;32];timeout(DATA_STALL,rx.read_exact(&mut expected)).await.context("Ожидание контрольной суммы BLAKE3")?.context("Чтение контрольной суммы BLAKE3")?;
     verify_hash(&expected,&hash.finalize())?;
-    let mut extra=[0];ensure!(timeout(IDLE,rx.read(&mut extra)).await??.is_none(),"Лишние данные в потоке");
-    f.flush().await?;f.sync_all().await?;ensure!(f.metadata().await?.len()==h.size,"Размер сохранённого файла не совпал");drop(f);
+    let mut extra=[0];ensure!(timeout(DATA_STALL,rx.read(&mut extra)).await.context("Ожидание конца потока")?.context("Чтение конца потока")?.is_none(),"Лишние данные в потоке");
+    f.flush().await.context("Сброс буфера файла")?;f.sync_all().await.context("Синхронизация файла на диске")?;ensure!(f.metadata().await?.len()==h.size,"Размер сохранённого файла не совпал");drop(f);
     temp.persist_noclobber(&target).map_err(|e|e.error)?;
-    tx.write_all(&[3]).await?;
+    write_data(tx,&[3]).await.context("Подтверждение BLAKE3")?;
     progress::Meter::complete(h.size,started,report);
     report(format!("Получено и проверено BLAKE3: {}",progress::format_bytes(h.size)));
     Ok(target)
@@ -372,5 +406,7 @@ mod tests {
     use super::*;
     #[test] fn sanitizes_names(){assert_eq!(safe_name("../../CON"),"PF__.._CON");assert_eq!(safe_name("NUL"),"PF_NUL");assert!(!safe_name("a/b\\c").contains('/'));}
     #[test] fn stun_parser(){let mut req=[0;20];req[4..8].copy_from_slice(&[0x21,0x12,0xa4,0x42]);let mut reply=req.to_vec();reply[..4].copy_from_slice(&[1,1,0,12]);reply.extend_from_slice(&[0,0x20,0,8,0,1,0x32,0x9a,0xe1,0x12,0xa6,0x43]);assert_eq!(parse_stun(&req,&reply).unwrap(),"192.0.2.1:5000".parse().unwrap());assert!(parse_stun(&req,&reply[..30]).is_err());}
-    #[test] fn local_transfer(){let dir=tempfile::tempdir().unwrap();let src=dir.path().join("test.bin");let dest=dir.path().join("receive");std::fs::create_dir(&dest).unwrap();let bytes:Vec<u8>=(0..12*1024*1024+123).map(|i|(i%251) as u8).collect();std::fs::write(&src,&bytes).unwrap();let mut a=Session::create(Role::Send,false,0,"127.0.0.1:9","").unwrap();let mut b=Session::create(Role::Receive,false,0,"127.0.0.1:9","").unwrap();a.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),a.socket.local_addr().unwrap().port())];b.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),b.socket.local_addr().unwrap().port())];let aj=a.configuration().unwrap();let bj=b.configuration().unwrap();let receiver=std::thread::spawn(move||b.run(&aj,&dest,Arc::new(AtomicBool::new(false)),&|_|{}));let events=Arc::new(std::sync::Mutex::new(Vec::<progress::Progress>::new()));let capture=events.clone();a.run(&bj,&src,Arc::new(AtomicBool::new(false)),&move|s|{if let Some(p)=progress::Progress::parse(&s){capture.lock().unwrap().push(p);}}).unwrap();let got=receiver.join().unwrap().unwrap();assert_eq!(std::fs::read(got).unwrap(),bytes);let events=events.lock().unwrap();assert!(events.iter().any(|p|p.text.contains("Получено; проверка")));assert!(events.iter().filter(|p|!p.verified).all(|p|p.fraction<1.0));assert!(events.last().unwrap().verified);assert_eq!(events.last().unwrap().done,bytes.len() as u64);}
+    #[test] fn local_transfer(){local_transfer_mode(false);}
+    #[test] fn local_transfer_bbr(){local_transfer_mode(true);}
+    fn local_transfer_mode(bbr:bool){let dir=tempfile::tempdir().unwrap();let src=dir.path().join("test.bin");let dest=dir.path().join("receive");std::fs::create_dir(&dest).unwrap();let bytes:Vec<u8>=(0..12*1024*1024+123).map(|i|(i%251) as u8).collect();std::fs::write(&src,&bytes).unwrap();let mut a=Session::create(Role::Send,false,0,"127.0.0.1:9","").unwrap();let mut b=Session::create(Role::Receive,false,0,"127.0.0.1:9","").unwrap();a.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),a.socket.local_addr().unwrap().port())];b.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),b.socket.local_addr().unwrap().port())];a.set_bbr(bbr);let aj=a.configuration().unwrap();let bj=b.configuration().unwrap();let receiver=std::thread::spawn(move||b.run(&aj,&dest,Arc::new(AtomicBool::new(false)),&|_|{}));let events=Arc::new(std::sync::Mutex::new(Vec::<progress::Progress>::new()));let capture=events.clone();a.run(&bj,&src,Arc::new(AtomicBool::new(false)),&move|s|{if let Some(p)=progress::Progress::parse(&s){capture.lock().unwrap().push(p);}}).unwrap();let got=receiver.join().unwrap().unwrap();assert_eq!(std::fs::read(got).unwrap(),bytes);let events=events.lock().unwrap();assert!(events.iter().any(|p|p.text.contains("Получено; проверка")));assert!(events.iter().filter(|p|!p.verified).all(|p|p.fraction<1.0));assert!(events.last().unwrap().verified);assert_eq!(events.last().unwrap().done,bytes.len() as u64);}
 }

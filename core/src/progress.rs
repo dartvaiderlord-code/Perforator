@@ -6,6 +6,7 @@ pub struct Progress {
 }
 impl Progress {
     pub fn parse(s:&str)->Option<Self>{serde_json::from_str(s.strip_prefix(PREFIX)?).ok()}
+    pub fn interrupted(&mut self){if !self.verified{self.mbps=0.0;self.text=format!("Передача остановлена\n{} / {} · {:.1}%\nСредняя до остановки: {:.2} МБ/с",format_bytes(self.done),format_bytes(self.total),self.fraction*100.0,self.average_mbps);}}
     pub fn is_event(s:&str)->bool{s.starts_with(PREFIX)}
     fn report(&self,report:&Reporter){if let Ok(s)=serde_json::to_string(self){report(format!("{PREFIX}{s}"));}}
 }
