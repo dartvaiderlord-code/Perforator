@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket, ToSocketAddrs}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 mod traversal;
 pub mod progress;
+mod pacing;
 pub mod qr;
 mod router;
 use traversal::*;
@@ -24,7 +25,7 @@ pub enum Role { Send, Receive }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invite { version: u8, role: Role, token: String, candidates: Vec<SocketAddr>, certificate: Option<String> }
-pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String, bbr: bool }
+pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String, bbr: bool, adaptive: bool }
 pub type Reporter = dyn Fn(String) + Send + Sync;
 fn token() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); STANDARD.encode(b) }
 fn valid_addr(a: SocketAddr) -> bool {
@@ -105,9 +106,10 @@ impl Session {
             let cert=rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
             (Some(STANDARD.encode(cert.cert.der())),Some(cert.key_pair.serialize_der()))
         } else {(None,None)};
-        Ok(Self{socket,mode,invite:Invite{version:2,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis,bbr:false})
+        Ok(Self{socket,mode,invite:Invite{version:2,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis,bbr:false,adaptive:false})
     }
     pub fn set_bbr(&mut self,enabled:bool){self.bbr=enabled;}
+    pub fn set_adaptive(&mut self,enabled:bool){self.adaptive=enabled;}
     pub fn diagnosis(&self)->&str { &self.diagnosis }
     pub fn configuration(&self)->Result<String>{ Ok(serde_json::to_string_pretty(&self.invite)?) }
     pub fn run(self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter)->Result<PathBuf>{
@@ -196,7 +198,7 @@ impl Session {
         drop(guard);
         report(format!("Прямой защищённый канал: {}",normalize_addr(conn.remote_address())));
         let transfer_started=Instant::now();
-        let result=if role==Role::Send {send_file(path,&mut tx,&mut rx,report).await?;path.to_path_buf()} else {receive_file(path,&mut tx,&mut rx,report).await?};
+        let result=if role==Role::Send {send_file(path,&mut tx,&mut rx,&conn,self.adaptive,report).await?;path.to_path_buf()} else {receive_file(path,&mut tx,&mut rx,report).await?};
         let stats=conn.stats().path;
         report(format!("QUIC: RTT {:.1} мс, потеряно пакетов {}/{}, окно перегрузки {}",stats.rtt.as_secs_f64()*1000.0,stats.lost_packets,stats.sent_packets,progress::format_bytes(stats.cwnd)));
         if role==Role::Receive { tx.finish()?; } let _=timeout(Duration::from_secs(5),tx.stopped()).await;
@@ -226,7 +228,7 @@ fn safe_name(s:&str)->String {
     let s=s.trim_matches(|c|c==' '||c=='.');
     format!("PF_{}",if s.is_empty(){"file"}else{s})
 }
-async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,report:&Reporter)->Result<()> {
+async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,conn:&quinn::Connection,adaptive:bool,report:&Reporter)->Result<()> {
     let mut f=tokio::fs::File::open(path).await?;
     f.set_max_buf_size(BUF);
     let meta=f.metadata().await?;ensure!(meta.is_file(),"Нужен обычный файл");
@@ -236,6 +238,9 @@ async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStrea
     let mut ack=[0];timeout(IDLE,rx.read_exact(&mut ack)).await??;ensure!(ack==[2],"Получатель не готов");
     let size=header.size;
     let confirmed=AtomicBool::new(false);
+    let delivered=std::sync::atomic::AtomicU64::new(0);
+    let mut pacer=adaptive.then(||pacing::Pacer::new(conn));
+    if adaptive{report("Адаптивный режим: дозирование отправки, поверх штатного QUIC".into());}
     let started=Instant::now();
     let mut queued=progress::Meter::new(size);
     queued.emit(0,"В очереди QUIC",false,report);
@@ -245,7 +250,12 @@ async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStrea
             let n=left.min(BUF as u64) as usize;
             f.read_exact(&mut buf[..n]).await?;
             hash.update(&buf[..n]);
-            timeout(IDLE,tx.write_all(&buf[..n])).await??;
+            if let Some(pacer)=pacer.as_mut(){
+                for chunk in buf[..n].chunks(pacing::CHUNK){
+                    pacer.wait(chunk.len(),conn,confirmed.load(Ordering::Relaxed),delivered.load(Ordering::Relaxed),report).await;
+                    timeout(IDLE,tx.write_all(chunk)).await??;
+                }
+            }else{timeout(IDLE,tx.write_all(&buf[..n])).await??;}
             left-=n as u64;
             if !confirmed.load(Ordering::Relaxed)&&queued.due(){queued.emit(size-left,"В очереди QUIC (оценка)",false,report);}
         }
@@ -268,7 +278,7 @@ async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStrea
                     let mut bytes=[0u8;8];rx.read_exact(&mut bytes).await?;
                     let done=u64::from_be_bytes(bytes);
                     ensure!(done>=last&&done<=size,"Некорректное подтверждение объёма");
-                    last=done;confirmed.store(true,Ordering::Relaxed);
+                    last=done;delivered.store(done,Ordering::Relaxed);confirmed.store(true,Ordering::Relaxed);
                     meter.emit(done,if done==size{"Получено; проверка BLAKE3 и запись"}else{"Подтверждено получателем"},false,report);
                 },
                 _=>bail!("Получатель не подтвердил целостность"),
@@ -305,7 +315,21 @@ async fn receive_file(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStr
     let mut buf=vec![0;BUF];let mut left=h.size;let mut hash=blake3::Hasher::new();
     while left>0{
         let n=left.min(BUF as u64) as usize;
-        timeout(IDLE,rx.read_exact(&mut buf[..n])).await??;
+        // Keep the read future alive across timer ticks; never restart a partial read.
+        {
+            let read=timeout(IDLE,rx.read_exact(&mut buf[..n]));
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    result=&mut read=>{result??;break;},
+                    _=tokio::time::sleep_until(meter.next_update())=>{
+                        let done=h.size-left;
+                        meter.emit(done,"Получение",false,report);
+                        if h.progress{progress_ack(tx,done).await?;}
+                    }
+                }
+            }
+        }
         f.write_all(&buf[..n]).await?;hash.update(&buf[..n]);left-=n as u64;
         if meter.due()&&left>0{
             let done=h.size-left;
