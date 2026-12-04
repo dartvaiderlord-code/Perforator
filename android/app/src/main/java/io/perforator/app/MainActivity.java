@@ -74,7 +74,7 @@ public class MainActivity extends Activity {
         }catch(Exception e){status.setText("Ошибка QR: "+e.getMessage());}
     }
     private void scanQr(){
-        try{new IntentIntegrator(this).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE_TYPES).setPrompt("Наведите камеру на QR-приглашение").setBeepEnabled(false).setOrientationLocked(false).initiateScan();}
+        try{new IntentIntegrator(this).setDesiredBarcodeFormats(java.util.Collections.singletonList("QR_CODE")).setPrompt("Наведите камеру на QR-приглашение").setBeepEnabled(false).setOrientationLocked(false).initiateScan();}
         catch(Exception e){status.setText("Камера недоступна. Используйте изображение QR или .pfor.");}
     }
     private void applyQr(String value){
