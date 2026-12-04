@@ -4,6 +4,7 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket, ToSocketAddrs}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 mod traversal;
+mod router;
 use traversal::*;
 use subtle::ConstantTimeEq;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::{timeout, Instant}};
@@ -19,7 +20,7 @@ pub enum Role { Send, Receive }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invite { version: u8, role: Role, token: String, candidates: Vec<SocketAddr>, certificate: Option<String> }
-pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, diagnosis: String }
+pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::PortLease>, diagnosis: String }
 pub type Reporter = dyn Fn(String) + Send + Sync;
 fn token() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); STANDARD.encode(b) }
 fn valid_addr(a: SocketAddr) -> bool {
@@ -41,6 +42,9 @@ fn parse_invite(s: &str) -> Result<Invite> {
 }
 impl Session {
     pub fn create(role:Role, ipv6:bool, port:u16, manual:&str, stun:&str) -> Result<Self> {
+        Self::create_with_router(role,ipv6,port,manual,stun,false)
+    }
+    pub fn create_with_router(role:Role, ipv6:bool, port:u16, manual:&str, stun:&str, open_router:bool) -> Result<Self> {
         let (socket,mode)=bind_socket(ipv6,port).context("Не удалось открыть UDP-порт")?;
         let port=socket.local_addr()?.port();
         let mut candidates=Vec::new();
@@ -70,16 +74,25 @@ impl Session {
                 Err(_)=>notes.push(format!("{value}: адрес не разрешён")),
             }
         }
+        let mut router_lease=None;
+        let mut router_note=String::new();
+        if open_router && mode!=IpMode::V6 {
+            match router::open(port) {
+                Ok((addr,lease))=>{if !candidates.contains(&addr){candidates.push(addr);}router_note=format!("Роутер: {} → {addr} (доступность извне не подтверждена)",lease.name());router_lease=Some(lease);},
+                Err(e)=>router_note=format!("Роутер: открыть UDP-порт не удалось ({e}); продолжаем прямое подключение."),
+            }
+        }
         for a in &local {if !candidates.contains(a){candidates.push(*a);}}
         candidates.sort_by_key(|a| candidate_rank(*a)); candidates.truncate(12);
         ensure!(!candidates.is_empty(),"Не найден подходящий IP. Укажите адрес вручную.");
-        let diagnosis=diagnose(mode,&local,&observations,&notes,stun.trim().is_empty());
+        let mut diagnosis=diagnose(mode,&local,&observations,&notes,stun.trim().is_empty());
+        if !router_note.is_empty(){diagnosis.push('\n');diagnosis.push_str(&router_note);}
         let lease=MappingLease::start(&socket,mode,&servers)?;
         let (certificate,secret_key)=if role==Role::Receive {
             let cert=rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
             (Some(STANDARD.encode(cert.cert.der())),Some(cert.key_pair.serialize_der()))
         } else {(None,None)};
-        Ok(Self{socket,mode,invite:Invite{version:2,role,token:token(),candidates,certificate},secret_key,lease,diagnosis})
+        Ok(Self{socket,mode,invite:Invite{version:2,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis})
     }
     pub fn diagnosis(&self)->&str { &self.diagnosis }
     pub fn configuration(&self)->Result<String>{ Ok(serde_json::to_string_pretty(&self.invite)?) }
