@@ -85,7 +85,7 @@ impl App{
                         "avatar"=>if let Some(img)=rfd::FileDialog::new().add_filter("Изображения",&["png","jpg","jpeg","webp","bmp"]).pick_file(){contacts::set_avatar(&path,&id,Some(&img))}else{Ok(())},
                         "reset"=>contacts::set_avatar(&path,&id,None),
                         "delete"=>{if rfd::MessageDialog::new().set_title("Удалить контакт?").set_description("Профиль и его локальные ключи будут удалены из книги.").set_buttons(rfd::MessageButtons::YesNo).show()==rfd::MessageDialogResult::Yes{
-                            if self.active_contact.as_deref()==Some(id.as_str()){self.active_contact=None;self.session=None;self.own.clear();self.peer.clear();}
+                            if self.active_contact.as_deref()==Some(id.as_str()){self.active_contact=None;self.session=None;self.own.clear();self.peer.clear();self.qr_texture=None;self.qr_visible=false;}
                             contacts::remove(&path,&id)
                         }else{Ok(())}},
                         _=>Ok(())

@@ -121,8 +121,11 @@ impl Session {
         let start=scheduled_time(scheduled)?;
         let peer=parse_invite(peer_json)?;
         ensure!(peer.role!=self.invite.role,"Один участник должен отправлять, другой получать");
+        if let Some((book,id))=&self.contact{
+            contacts::check_peer(book,id,&self.invite,&peer)?;
+        }
         let mut peers:Vec<_>=peer.candidates.iter().copied().filter(|a|self.mode.supports(*a)).collect();
-        peers.sort_by_key(|a|candidate_rank(*a));
+        if self.contact.is_none(){peers.sort_by_key(|a|candidate_rank(*a));}
         ensure!(!peers.is_empty(),"Нет совместимых IPv4/IPv6 адресов");
         report(self.diagnosis.clone());
         if let Some(start)=start {
@@ -215,8 +218,10 @@ impl Session {
             report(format!("QUIC: RTT {:.1} мс, потеряно пакетов {}/{}, окно перегрузки {}",stats.rtt.as_secs_f64()*1000.0,stats.lost_packets,stats.sent_packets,progress::format_bytes(stats.cwnd)));
             match result{
                 Ok((path,sample))=>{
-                    if let (Some((book,id)),Some(rate))=(&self.contact,sample){
-                        if let Err(e)=contacts::record_success(book,id,speed,rate){report(format!("Контакты: не удалось сохранить статистику ({e})"));}
+                    if let Some((book,id))=&self.contact{
+                        if let Err(e)=contacts::remember_success(book,id,&self.invite,&peer,remote,speed,sample){
+                            report(format!("Контакты: не удалось сохранить результат ({e})"));
+                        }
                     }
                     // Receiver already finished its ACK stream; allow acknowledgements
                     // to drain before closing the connection.

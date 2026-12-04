@@ -65,3 +65,10 @@ fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeDeleteContact(mut env:JNIEnv,_:JClass,path:JString,id:JString)->jstring{
     let r=(||{let p=input(&mut env,&path)?;let id=input(&mut env,&id)?;contacts::remove(Path::new(&p),&id)?;Ok(String::new())})();output(&mut env,r)
 }
+
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeValidateSpeed(mut env:JNIEnv,_:JClass,mode:jint,limit:JString,unit:jint)->jstring{
+    let r=input(&mut env,&limit).and_then(|s|SpeedSettings::parse(SpeedMode::from_index(mode),&s,unit!=0)).map(|_|String::new());output(&mut env,r)
+}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeDiscard(_:JNIEnv,_:JClass){
+    if CANCEL.lock().unwrap().is_none(){*SESSION.lock().unwrap()=None;}
+}

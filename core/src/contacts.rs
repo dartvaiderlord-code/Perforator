@@ -84,6 +84,25 @@ pub fn restore(path:&Path,id:&str,role:Role,override_speed:Option<SpeedSettings>
     Ok((s,serde_json::to_string_pretty(&peer)?,c.view()))
 }
 pub fn remove(path:&Path,id:&str)->Result<()>{locked(path,|b|{let before=b.entries.len();b.entries.retain(|c|c.id!=id);ensure!(b.entries.len()!=before,"Контакт не найден");Ok(())})}
+pub(crate) fn check_peer(path:&Path,id:&str,own:&Invite,peer:&Invite)->Result<()>{
+    let book=load(path)?;
+    let c=book.entries.iter().find(|c|c.id==id).context("Контакт удалён")?;
+    ensure!(c.own.token==own.token&&c.own.certificate==own.certificate&&c.peer.token==peer.token&&c.peer.certificate==peer.certificate,
+        "Приглашение не принадлежит выбранному контакту. Создайте новое приглашение для другого участника.");
+    Ok(())
+}
+pub(crate) fn remember_success(path:&Path,id:&str,own:&Invite,peer:&Invite,remote:SocketAddr,settings:SpeedSettings,rate:Option<f64>)->Result<()>{
+    locked(path,|book|{
+        let c=book.entries.iter_mut().find(|c|c.id==id).context("Контакт удалён")?;
+        ensure!(c.own.token==own.token&&c.own.certificate==own.certificate&&c.peer.token==peer.token&&c.peer.certificate==peer.certificate,"Идентичность контакта изменилась");
+        c.own=own.clone();c.peer=peer.clone();
+        if valid_addr(remote){c.peer.candidates.retain(|a|*a!=remote);c.peer.candidates.insert(0,remote);c.peer.candidates.truncate(12);}
+        if let Some(rate)=rate{
+            if rate.is_finite()&&rate>0.0{let sample=Sample{settings,mb_per_sec:rate};c.last=Some(sample);if c.best.is_none_or(|v|rate>v.mb_per_sec){c.best=Some(sample);}}
+        }
+        Ok(())
+    })
+}
 pub fn record_success(path:&Path,id:&str,settings:SpeedSettings,rate:f64)->Result<()>{
     ensure!(rate.is_finite()&&rate>0.0,"Некорректная скорость");
     locked(path,|b|{
@@ -120,5 +139,28 @@ mod tests{
         let view=list(&path).unwrap().remove(0);assert_eq!(view.best.unwrap().mb_per_sec,7.5);assert_eq!(view.last.unwrap().mb_per_sec,6.0);
         let json=serde_json::to_string(&view).unwrap();assert!(!json.contains(&own));assert!(!json.contains("certificate"));
         remove(&path,&v.id).unwrap();assert!(list(&path).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod connection_tests{
+    use super::*;
+    #[test]fn contacts_connect_in_reverse_direction(){
+        let dir=tempfile::tempdir().unwrap();let abook=dir.path().join("a").join("contacts.json");let bbook=dir.path().join("b").join("contacts.json");
+        let mut a=Session::create(Role::Send,false,0,"127.0.0.1:9","").unwrap();
+        let mut b=Session::create(Role::Receive,false,0,"127.0.0.1:9","").unwrap();
+        let aa=SocketAddr::new(Ipv4Addr::LOCALHOST.into(),a.socket.local_addr().unwrap().port());
+        let bb=SocketAddr::new(Ipv4Addr::LOCALHOST.into(),b.socket.local_addr().unwrap().port());
+        a.invite.candidates=vec![aa];b.invite.candidates=vec![bb];
+        let aj=a.configuration().unwrap();let bj=b.configuration().unwrap();
+        let av=save(&abook,&mut a,&bj,"B",Network{manual:aa.to_string(),..Default::default()}).unwrap();
+        let bv=save(&bbook,&mut b,&aj,"A",Network{manual:bb.to_string(),..Default::default()}).unwrap();
+        drop(a);drop(b);
+        let (a,ap,_)=restore(&abook,&av.id,Role::Receive,None).unwrap();
+        let (b,bp,_)=restore(&bbook,&bv.id,Role::Send,None).unwrap();
+        let data=vec![31u8;1024*1024+37];let src=dir.path().join("source");std::fs::write(&src,&data).unwrap();let dst=dir.path().join("dst");std::fs::create_dir(&dst).unwrap();
+        let receiver=std::thread::spawn(move||a.run(&ap,&dst,Arc::new(AtomicBool::new(false)),&|_|{}));
+        b.run(&bp,&src,Arc::new(AtomicBool::new(false)),&|_|{}).unwrap();
+        assert_eq!(std::fs::read(receiver.join().unwrap().unwrap()).unwrap(),data);
     }
 }
