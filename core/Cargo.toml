@@ -1,6 +1,6 @@
 [package]
 name = "perforator-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 [lib]
 name = "perforator_core"
@@ -9,6 +9,7 @@ crate-type = ["rlib", "cdylib"]
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 if-addrs = "0.13"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "crypto"] }

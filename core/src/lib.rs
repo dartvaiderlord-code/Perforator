@@ -6,6 +6,7 @@ use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket, ToSocketAddrs
 mod traversal;
 mod router;
 use traversal::*;
+pub use traversal::scheduled_time;
 use subtle::ConstantTimeEq;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::{timeout, Instant}};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -20,7 +21,7 @@ pub enum Role { Send, Receive }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invite { version: u8, role: Role, token: String, candidates: Vec<SocketAddr>, certificate: Option<String> }
-pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::PortLease>, diagnosis: String }
+pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String }
 pub type Reporter = dyn Fn(String) + Send + Sync;
 fn token() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); STANDARD.encode(b) }
 fn valid_addr(a: SocketAddr) -> bool {
@@ -45,6 +46,9 @@ impl Session {
         Self::create_with_router(role,ipv6,port,manual,stun,false)
     }
     pub fn create_with_router(role:Role, ipv6:bool, port:u16, manual:&str, stun:&str, open_router:bool) -> Result<Self> {
+        Self::create_with_options(role,ipv6,port,manual,stun,open_router,false)
+    }
+    pub fn create_with_options(role:Role, ipv6:bool, port:u16, manual:&str, stun:&str, open_router:bool, predict:bool) -> Result<Self> {
         let (socket,mode)=bind_socket(ipv6,port).context("Не удалось открыть UDP-порт")?;
         let port=socket.local_addr()?.port();
         let mut candidates=Vec::new();
@@ -78,12 +82,18 @@ impl Session {
         let mut router_note=String::new();
         if open_router && mode!=IpMode::V6 {
             match router::open(port) {
-                Ok((addr,lease))=>{if !candidates.contains(&addr){candidates.push(addr);}router_note=format!("Роутер: {} → {addr} (доступность извне не подтверждена)",lease.name());router_lease=Some(lease);},
+                Ok((addr,lease))=>{if !candidates.contains(&addr){candidates.push(addr);}router_note=format!("Роутер: {} → {addr} (доступность извне не подтверждена)",lease.name());router_lease=Some(router::RenewingLease::start(lease,addr)?);},
                 Err(e)=>router_note=format!("Роутер: открыть UDP-порт не удалось ({e}); продолжаем прямое подключение."),
             }
         }
         for a in &local {if !candidates.contains(a){candidates.push(*a);}}
         candidates.sort_by_key(|a| candidate_rank(*a)); candidates.truncate(12);
+        if predict {
+            let extra=predicted_candidates(&observations);
+            let mut added=0;
+            for a in extra {if candidates.len()<12 && !candidates.contains(&a){candidates.push(a);added+=1;}}
+            notes.push(format!("Экспериментальный прогноз: {added} дополнительных адресов (не гарантирует соединение)"));
+        }
         ensure!(!candidates.is_empty(),"Не найден подходящий IP. Укажите адрес вручную.");
         let mut diagnosis=diagnose(mode,&local,&observations,&notes,stun.trim().is_empty());
         if !router_note.is_empty(){diagnosis.push('\n');diagnosis.push_str(&router_note);}
@@ -96,14 +106,27 @@ impl Session {
     }
     pub fn diagnosis(&self)->&str { &self.diagnosis }
     pub fn configuration(&self)->Result<String>{ Ok(serde_json::to_string_pretty(&self.invite)?) }
-    pub fn run(mut self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter)->Result<PathBuf>{
+    pub fn run(self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter)->Result<PathBuf>{
+        self.run_scheduled(peer_json,path,cancel,report,"")
+    }
+    pub fn run_scheduled(mut self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter, scheduled:&str)->Result<PathBuf>{
+        let start=scheduled_time(scheduled)?;
         let peer=parse_invite(peer_json)?;
         ensure!(peer.role!=self.invite.role,"Один участник должен отправлять, другой получать");
         let mut peers:Vec<_>=peer.candidates.iter().copied().filter(|a|self.mode.supports(*a)).collect();
         peers.sort_by_key(|a|candidate_rank(*a));
         ensure!(!peers.is_empty(),"Нет совместимых IPv4/IPv6 адресов");
-        drop(self.lease.take());
         report(self.diagnosis.clone());
+        if let Some(start)=start {
+            report(format!("Запланировано подключение: {} UTC",start.format("%Y-%m-%d %H:%M")));
+            while chrono::Utc::now()<start {
+                ensure!(!cancel.load(Ordering::Relaxed),"Отменено");
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        ensure!(!cancel.load(Ordering::Relaxed),"Отменено");
+        if let Some(router)=&self._router {report(router.status());}
+        drop(self.lease.take());
         let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         rt.block_on(async {
             let work=self.transfer(peer,peers,path,report);
@@ -138,7 +161,8 @@ impl Session {
             let conn=loop {
                 if Instant::now()>=deadline {bail!("Прямое соединение не установлено. Проверьте NAT, адреса и межсетевой экран.");}
                 let mut tasks=tokio::task::JoinSet::new();
-                for a in &peers { if let Ok(attempt)=endpoint.connect(*a,SERVER_NAME) { tasks.spawn(async move {timeout(Duration::from_secs(5),attempt).await.ok().and_then(|r|r.ok())}); } }
+                // Prefer the authenticated address, without excluding fallback candidates.
+                for (i,a) in peers.iter().enumerate() { let endpoint=endpoint.clone();let addr=*a; tasks.spawn(async move {if i>0 {tokio::time::sleep(Duration::from_millis((i as u64*40).min(400))).await;}let attempt=endpoint.connect(addr,SERVER_NAME).ok()?;timeout(Duration::from_secs(5),attempt).await.ok().and_then(|r|r.ok())}); }
                 let mut winner=None;
                 while let Some(r)=tasks.join_next().await {if let Ok(Some(c))=r { winner=Some(c); break; }}
                 tasks.abort_all(); if let Some(c)=winner {break c;} tokio::time::sleep(Duration::from_millis(300)).await;
@@ -161,9 +185,11 @@ impl Session {
         };
         drop(guard);
         report(format!("Прямой защищённый канал: {}",normalize_addr(conn.remote_address())));
+        let transfer_started=Instant::now();
         let result=if role==Role::Send {send_file(path,&mut tx,&mut rx,report).await?;path.to_path_buf()} else {receive_file(path,&mut tx,&mut rx,report).await?};
         if role==Role::Receive { tx.finish()?; } let _=timeout(Duration::from_secs(5),tx.stopped()).await;
         conn.close(0u32.into(),b"done"); let _=timeout(Duration::from_secs(5),endpoint.wait_idle()).await;
+        report(format!("Сеанс завершён за {:.1} с",transfer_started.elapsed().as_secs_f64()));
         Ok(result)
     }
 }

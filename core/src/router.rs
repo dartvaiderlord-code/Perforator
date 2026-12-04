@@ -4,9 +4,9 @@ use std::net::SocketAddrV4;
 use igd_next::{Gateway,PortMappingProtocol};
 const LIFETIME:u32=7200;
 pub(crate) enum PortLease {
-    Pcp{socket:UdpSocket,request:[u8;60]},
-    Pmp{socket:UdpSocket,request:[u8;12]},
-    Upnp{gateway:Gateway,port:u16},
+    Pcp{socket:UdpSocket,request:[u8;60],lifetime:u32},
+    Pmp{socket:UdpSocket,request:[u8;12],lifetime:u32},
+    Upnp{gateway:Gateway,port:u16,local:SocketAddr},
 }
 impl PortLease {
     pub fn name(&self)->&'static str{match self{Self::Pcp{..}=>"PCP",Self::Pmp{..}=>"NAT-PMP",Self::Upnp{..}=>"UPnP"}}
@@ -14,9 +14,9 @@ impl PortLease {
 impl Drop for PortLease {
     fn drop(&mut self){
         match self {
-            Self::Pcp{socket,request}=>{request[4..8].fill(0);let _=socket.send(request);},
-            Self::Pmp{socket,request}=>{request[8..12].fill(0);let _=socket.send(request);},
-            Self::Upnp{gateway,port}=>{let _=gateway.remove_port(PortMappingProtocol::UDP,*port);},
+            Self::Pcp{socket,request,..}=>{request[4..8].fill(0);let _=socket.send(request);},
+            Self::Pmp{socket,request,..}=>{request[8..12].fill(0);let _=socket.send(request);},
+            Self::Upnp{gateway,port,..}=>{let _=gateway.remove_port(PortMappingProtocol::UDP,*port);},
         }
     }
 }
@@ -59,7 +59,7 @@ fn pcp(gw:Ipv4Addr,port:u16)->Result<(SocketAddr,PortLease)>{
     let mut nonce=[0u8;12];OsRng.fill_bytes(&mut nonce);let mut request=pcp_request(local,port,nonce);
     let mut b=[0;256];let n=exchange(&socket,&request,&mut b,|v|v.len()>=24 && v[0]==2 && v[1]==129)?;
     let a=pcp_reply(&request,&b[..n])?;request[42..44].copy_from_slice(&a.port().to_be_bytes());request[44..60].copy_from_slice(&match a.ip(){IpAddr::V4(v)=>v.to_ipv6_mapped().octets(),_=>unreachable!()});
-    Ok((a,PortLease::Pcp{socket,request}))
+    Ok((a,PortLease::Pcp{socket,request,lifetime:u32::from_be_bytes(b[4..8].try_into()?)}))
 }
 fn pmp(gw:Ipv4Addr,port:u16)->Result<(SocketAddr,PortLease)>{
     let socket=control(gw)?;let mut b=[0;64];
@@ -69,14 +69,14 @@ fn pmp(gw:Ipv4Addr,port:u16)->Result<(SocketAddr,PortLease)>{
     let n=exchange(&socket,&request,&mut b,|v|v.len()>=8 && v[0]==0 && v[1]==129)?;
     ensure!(n>=16 && b[2..4]==[0,0] && b[8..10]==request[4..6] && u32::from_be_bytes(b[12..16].try_into()?)>0,"NAT-PMP: отказ");
     let a=SocketAddr::new(ip.into(),u16::from_be_bytes([b[10],b[11]]));ensure!(valid_addr(a),"NAT-PMP: неверный адрес");
-    request[6..8].copy_from_slice(&a.port().to_be_bytes());Ok((a,PortLease::Pmp{socket,request}))
+    request[6..8].copy_from_slice(&a.port().to_be_bytes());Ok((a,PortLease::Pmp{socket,request,lifetime:u32::from_be_bytes(b[12..16].try_into()?)}))
 }
 fn upnp(port:u16)->Result<(SocketAddr,PortLease)>{
     let gateway=igd_next::search_gateway(igd_next::SearchOptions{timeout:Some(Duration::from_secs(3)),single_search_timeout:Some(Duration::from_secs(2)),..Default::default()})?;
     let route=UdpSocket::bind("0.0.0.0:0")?;route.connect(gateway.addr)?;
     let local=SocketAddr::new(route.local_addr()?.ip(),port);
     let a=gateway.get_any_address(PortMappingProtocol::UDP,local,LIFETIME,"Perforator P2P")?;
-    let lease=PortLease::Upnp{gateway,port:a.port()};ensure!(valid_addr(a)&&a.is_ipv4(),"UPnP: неверный IPv4");Ok((a,lease))
+    let lease=PortLease::Upnp{gateway,port:a.port(),local};ensure!(valid_addr(a)&&a.is_ipv4(),"UPnP: неверный IPv4");Ok((a,lease))
 }
 pub(crate) fn open(port:u16)->Result<(SocketAddr,PortLease)>{
     if let Ok(gateways)=getifs::gateway_ipv4_addrs(){
@@ -96,4 +96,65 @@ mod tests{
         let req=pcp_request(Ipv4Addr::new(192,168,1,2),12345,[7;12]);let mut res=req;res[1]=129;res[42..44].copy_from_slice(&54321u16.to_be_bytes());res[44..60].copy_from_slice(&Ipv4Addr::new(192,0,2,1).to_ipv6_mapped().octets());
         assert_eq!(pcp_reply(&req,&res).unwrap(),"192.0.2.1:54321".parse().unwrap());res[24]^=1;assert!(pcp_reply(&req,&res).is_err());res[24]^=1;res[4..8].fill(0);assert!(pcp_reply(&req,&res).is_err());
     }
+}
+
+// Keep a successful mapping alive while the invitation or transfer is active.
+impl PortLease {
+    fn interval(&self)->Duration {
+        let secs=match self{Self::Pcp{lifetime,..}|Self::Pmp{lifetime,..}=>*lifetime,Self::Upnp{..}=>LIFETIME};
+        Duration::from_secs(u64::from((secs/2).clamp(1,1800)))
+    }
+    fn renew(&mut self,expected:SocketAddr)->Result<()> {
+        match self {
+            Self::Pcp{socket,request,lifetime}=>{
+                let mut b=[0;256];let n=exchange(socket,request,&mut b,|v|v.len()>=24&&v[0]==2&&v[1]==129)?;
+                let a=pcp_reply(request,&b[..n])?;
+                ensure!(a==expected,"PCP: внешний адрес изменился, создайте новое приглашение");
+                *lifetime=u32::from_be_bytes(b[4..8].try_into()?);
+            },
+            Self::Pmp{socket,request,lifetime}=>{
+                let mut b=[0;64];
+                let n=exchange(socket,&[0,0],&mut b,|v|v.len()>=8&&v[0]==0&&v[1]==128)?;
+                ensure!(n>=12&&b[2..4]==[0,0],"NAT-PMP: внешний IP недоступен");
+                ensure!(IpAddr::V4(Ipv4Addr::new(b[8],b[9],b[10],b[11]))==expected.ip(),"NAT-PMP: внешний IP изменился");
+                let n=exchange(socket,request,&mut b,|v|v.len()>=8&&v[0]==0&&v[1]==129)?;
+                ensure!(n>=16&&b[2..4]==[0,0]&&b[8..10]==request[4..6],"NAT-PMP: отказ");
+                ensure!(u16::from_be_bytes([b[10],b[11]])==expected.port(),"NAT-PMP: внешний порт изменился");
+                *lifetime=u32::from_be_bytes(b[12..16].try_into()?);ensure!(*lifetime>0,"NAT-PMP: нулевой срок");
+            },
+            Self::Upnp{gateway,port,local}=>{
+                ensure!(IpAddr::from(gateway.get_external_ip()?)==expected.ip(),"UPnP: внешний IP изменился");
+                gateway.add_port(PortMappingProtocol::UDP,*port,*local,LIFETIME,"Perforator P2P")?;
+            },
+        }
+        Ok(())
+    }
+}
+pub(crate) struct RenewingLease {
+    stop:Arc<AtomicBool>,worker:Option<std::thread::JoinHandle<()>>,status:Arc<std::sync::Mutex<String>>
+}
+impl RenewingLease {
+    pub fn start(mut lease:PortLease,addr:SocketAddr)->Result<Self>{
+        let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
+        let status=Arc::new(std::sync::Mutex::new(format!("Роутер: {} — сопоставление создано",lease.name())));
+        let state=status.clone();
+        let worker=std::thread::Builder::new().name("pf-router-lease".into()).spawn(move||{
+            let mut delay=lease.interval();
+            loop {
+                std::thread::park_timeout(delay);
+                if flag.load(Ordering::Acquire){break;}
+                match lease.renew(addr){
+                    Ok(())=>{delay=lease.interval();*state.lock().unwrap()=format!("Роутер: {} — сопоставление продлено",lease.name());},
+                    Err(e)=>{delay=Duration::from_secs(15);*state.lock().unwrap()=format!("Роутер: ошибка продления ({e:#}); возможно нужно новое приглашение");}
+                }
+            }
+            // Drop sends a best-effort deletion.
+            drop(lease);
+        })?;
+        Ok(Self{stop,worker:Some(worker),status})
+    }
+    pub fn status(&self)->String{self.status.lock().unwrap().clone()}
+}
+impl Drop for RenewingLease{
+    fn drop(&mut self){self.stop.store(true,Ordering::Release);if let Some(w)=self.worker.take(){w.thread().unpark();/* cleanup on worker, do not block UI */}}
 }

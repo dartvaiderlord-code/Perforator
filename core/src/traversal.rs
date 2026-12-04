@@ -113,3 +113,38 @@ mod tests{
         assert_eq!(r1.unwrap(),Some(bb));assert_eq!(r2.unwrap(),Some(aa));
     }
 }
+
+// Extrapolate only a consistent small stride from three distinct STUN destinations.
+// Never guess another IP or send a broad range of probes.
+pub(crate) fn predicted_candidates(obs:&[(SocketAddr,SocketAddr)])->Vec<SocketAddr>{
+    let mut samples:Vec<(SocketAddr,SocketAddr)>=Vec::new();
+    for &(server,mapped) in obs {
+        if mapped.is_ipv4() && candidate_rank(mapped)==1 && !samples.iter().any(|(s,_)|*s==server){samples.push((server,mapped));}
+    }
+    if samples.len()<3{return vec![];}
+    let vals:Vec<_>=samples.iter().map(|(_,a)|*a).collect();
+    let last=*vals.last().unwrap();
+    if vals.iter().any(|a|a.ip()!=last.ip()){return vec![];}
+    let step=i32::from(vals[1].port())-i32::from(vals[0].port());
+    if step==0 || step.abs()>16 || !vals.windows(2).all(|w|i32::from(w[1].port())-i32::from(w[0].port())==step){return vec![];}
+    (1..=3).filter_map(|i|{let v=i32::from(last.port())+i*step;if (1024..=65535).contains(&v){Some(SocketAddr::new(last.ip(),v as u16))}else{None}}).collect()
+}
+pub fn scheduled_time(s:&str)->Result<Option<chrono::DateTime<chrono::Utc>>>{
+    if s.trim().is_empty(){return Ok(None);}
+    let naive=chrono::NaiveDateTime::parse_from_str(s.trim(),"%Y-%m-%d %H:%M").context("Время UTC: ГГГГ-ММ-ДД ЧЧ:ММ")?;
+    let time=naive.and_utc();let now=chrono::Utc::now();
+    ensure!(time>=now-chrono::Duration::seconds(60),"Время подключения уже прошло");
+    ensure!(time<=now+chrono::Duration::hours(24),"Запланировать можно не более чем на 24 часа");
+    Ok(Some(time))
+}
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+    #[test]fn prediction_is_bounded_and_requires_consistent_stride(){
+        let samples:Vec<_>=(0..3).map(|i|(SocketAddr::new(Ipv4Addr::new(192,0,2,10+i).into(),3478),SocketAddr::new(Ipv4Addr::new(192,0,2,1).into(),40000+i as u16*2))).collect();
+        assert_eq!(predicted_candidates(&samples).iter().map(|a|a.port()).collect::<Vec<_>>(),vec![40006,40008,40010]);
+        assert!(predicted_candidates(&samples[..2]).is_empty());
+        let mut bad=samples.clone();bad[2].1.set_port(45000);assert!(predicted_candidates(&bad).is_empty());
+    }
+    #[test]fn schedule_validation(){assert!(scheduled_time("").unwrap().is_none());assert!(scheduled_time("invalid").is_err());assert!(scheduled_time("2000-01-01 00:00").is_err());let later=(chrono::Utc::now()+chrono::Duration::minutes(10)).format("%Y-%m-%d %H:%M").to_string();assert!(scheduled_time(&later).unwrap().is_some());}
+}
