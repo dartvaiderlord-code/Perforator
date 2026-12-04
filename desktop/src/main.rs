@@ -11,7 +11,7 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
     egui::TopBottomPanel::bottom("transfer_progress").show(ctx,|ui|{
         ui.label(&self.status);
         if let Some(p)=&self.progress{
-            ui.add(egui::ProgressBar::new(p.fraction).show_percentage());
+            ui.add(egui::ProgressBar::new(p.fraction).text(format!("{:.1}%",p.fraction*100.0)));
             ui.label(&p.text);
         }else if self.transferring{ui.spinner();}
         if self.transferring && ui.button("Отменить передачу").clicked(){self.cancel.store(true,Ordering::Relaxed);}
