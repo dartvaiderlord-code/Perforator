@@ -11,8 +11,8 @@ import android.net.Uri;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.util.Base64;
-import com.google.zxing.integration.android.IntentIntegrator;
-import com.google.zxing.integration.android.IntentResult;
+import android.Manifest;
+import android.content.pm.PackageManager;
 import android.provider.OpenableColumns;
 import android.view.View;
 import android.view.WindowManager;
@@ -39,7 +39,7 @@ public class MainActivity extends Activity {
     private LinearLayout root,advanced; private EditText port,manual,stun,peer,scheduled; private CheckBox ipv6,openRouter,predict; private RadioGroup roles;
     private TextView status,fileLabel; private Button create,save,copy,load,pick,start,cancel,export,showQr,saveQr,scanQr,loadQr;
     private String own=""; private File selected,received; private boolean busy=false,transferring=false; private int role=0;
-    private static final int PICK_FILE=1, LOAD_CONFIG=2, SAVE_CONFIG=3, EXPORT_FILE=4, SAVE_QR=5, LOAD_QR=6;
+    private static final int PICK_FILE=1, LOAD_CONFIG=2, SAVE_CONFIG=3, EXPORT_FILE=4, SAVE_QR=5, LOAD_QR=6, SCAN_QR=7, CAMERA_PERMISSION=101;
     private int dp(int x){return (int)(x*getResources().getDisplayMetrics().density);}
     private TextView label(String t){TextView v=new TextView(this);v.setText(t);v.setTextSize(15);v.setPadding(0,dp(6),0,dp(4));root.addView(v);return v;}
     private EditText edit(String hint,String initial,boolean multi){EditText e=new EditText(this);e.setHint(hint);e.setText(initial);e.setSingleLine(!multi);if(multi)e.setMinLines(3);root.addView(e);return e;}
@@ -74,8 +74,24 @@ public class MainActivity extends Activity {
         }catch(Exception e){status.setText("Ошибка QR: "+e.getMessage());}
     }
     private void scanQr(){
-        try{new IntentIntegrator(this).setDesiredBarcodeFormats(java.util.Collections.singletonList("QR_CODE")).setPrompt("Наведите камеру на QR-приглашение").setBeepEnabled(false).setOrientationLocked(false).initiateScan();}
-        catch(Exception e){status.setText("Камера недоступна. Используйте изображение QR или .pfor.");}
+        if(!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)){
+            status.setText("Камера не обнаружена. Используйте QR с картинки.");return;
+        }
+        if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){
+            requestPermissions(new String[]{Manifest.permission.CAMERA},CAMERA_PERMISSION);return;
+        }
+        launchScanner();
+    }
+    private void launchScanner(){
+        try{startActivityForResult(new Intent(this,QrScannerActivity.class),SCAN_QR);}
+        catch(RuntimeException e){android.util.Log.e("Perforator","Cannot launch scanner",e);status.setText("Не удалось открыть камеру: "+e.getClass().getSimpleName());}
+    }
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
+        super.onRequestPermissionsResult(request,permissions,results);
+        if(request==CAMERA_PERMISSION){
+            if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)launchScanner();
+            else status.setText("Разрешение на камеру не выдано. Разрешите его в настройках Android или используйте QR с картинки.");
+        }
     }
     private void applyQr(String value){
         String v=nativeValidateInvite(value,role);
@@ -85,7 +101,7 @@ public class MainActivity extends Activity {
     private void document(String action,int request,String name){Intent i=new Intent(action);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType(request==SAVE_CONFIG?"application/json":request==SAVE_QR?"image/png":request==LOAD_QR?"image/*":"*/*");if(name!=null)i.putExtra(Intent.EXTRA_TITLE,name);try{startActivityForResult(i,request);}catch(Exception e){status.setText(e.toString());}}
     private String displayName(Uri u){try(Cursor c=getContentResolver().query(u,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst()){String s=c.getString(0);if(s!=null)return s.replaceAll("[\\\\/\\p{Cntrl}]","_");}}catch(Exception ignored){}return "file";}
     private void copyStream(InputStream in,OutputStream out)throws IOException{if(in==null||out==null)throw new IOException("Не удалось открыть файл");byte[] b=new byte[128*1024];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);IntentResult scan=IntentIntegrator.parseActivityResult(request,result,data);if(scan!=null){if(scan.getContents()!=null)applyQr(scan.getContents());return;}if(result!=RESULT_OK||data==null||data.getData()==null)return;Uri u=data.getData();String snapshot=own;final int rr=role;File f=received;busy=true;refresh();status.setText("Работа с файлом…");worker.execute(()->{try{
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==SCAN_QR){if(result==RESULT_OK&&data!=null){String value=data.getStringExtra(QrScannerActivity.EXTRA_QR);if(value!=null)applyQr(value);}else if(data!=null&&data.hasExtra(QrScannerActivity.EXTRA_ERROR)){status.setText(data.getStringExtra(QrScannerActivity.EXTRA_ERROR));}return;}if(result!=RESULT_OK||data==null||data.getData()==null)return;Uri u=data.getData();String snapshot=own;final int rr=role;File f=received;busy=true;refresh();status.setText("Работа с файлом…");worker.execute(()->{try{
         if(request==PICK_FILE){String name=displayName(u);if(name.isEmpty()||name.equals(".")||name.equals(".."))name="file";File dir=Files.createTempDirectory(getCacheDir().toPath(),"outgoing-").toFile();File out=new File(dir,name);try(InputStream in=getContentResolver().openInputStream(u);OutputStream os=new FileOutputStream(out)){copyStream(in,os);}catch(Exception e){out.delete();dir.delete();throw e;}runOnUiThread(()->{if(selected!=null){File old=selected;old.delete();old.getParentFile().delete();}selected=out;fileLabel.setText(out.getName()+" · "+out.length()+" байт");});}
         else if(request==LOAD_CONFIG){try(InputStream in=getContentResolver().openInputStream(u);ByteArrayOutputStream out=new ByteArrayOutputStream()){if(in==null)throw new IOException("Файл не открыт");byte[] buf=new byte[2048];int n;while((n=in.read(buf))!=-1){if(out.size()+n>16384)throw new IOException("Слишком большой файл соединения");out.write(buf,0,n);}String v=new String(out.toByteArray(),StandardCharsets.UTF_8);runOnUiThread(()->peer.setText(v));}}
         else if(request==LOAD_QR){
