@@ -45,7 +45,7 @@ async fn read_exact(rx:&mut quinn::RecvStream,mut data:&mut[u8])->Result<()>{
     }
     Ok(())
 }
-pub(crate) async fn send(source:&Source,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,conn:&quinn::Connection,adaptive:bool,report:&Reporter)->Result<()>{
+pub(crate) async fn send(source:&Source,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,conn:&quinn::Connection,speed:SpeedSettings,failures:u32,report:&Reporter)->Result<Option<f64>>{
     let h=&source.manifest;
     let mut f=disk(tokio::fs::File::open(&source.path).await,"Открытие исходника")?;
     f.set_max_buf_size(BLOCK);
@@ -69,7 +69,7 @@ pub(crate) async fn send(source:&Source,tx:&mut quinn::SendStream,rx:&mut quinn:
     meter.emit(offset,if offset>0{"Докачка: проверенные блоки"}else{"Подтверждено получателем"},false,report);
     let sending=async{
         let mut buf=vec![0;BLOCK];let mut pos=offset;
-        let mut pacer=adaptive.then(||pacing::Pacer::new(conn));
+        let mut pacer=pacing::Pacer::new(conn,speed,failures);
         while pos<h.size{
             let n=(h.size-pos).min(BLOCK as u64) as usize;
             disk(f.read_exact(&mut buf[..n]).await,"Чтение исходника")?;
@@ -115,7 +115,8 @@ pub(crate) async fn send(source:&Source,tx:&mut quinn::SendStream,rx:&mut quinn:
     }
     progress::Meter::complete_from(h.size,offset,started,report);
     report("Файл сохранён получателем и полностью проверен BLAKE3".into());
-    Ok(())
+    let transferred=h.size.saturating_sub(offset);
+    Ok((transferred>=32*1024*1024).then(||transferred as f64/started.elapsed().as_secs_f64().max(0.001)/1e6))
 }
 fn regular_or_missing(path:&Path)->Result<()>{
     match std::fs::symlink_metadata(path){

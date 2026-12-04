@@ -6,6 +6,8 @@ use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket, ToSocketAddrs
 mod traversal;
 pub mod progress;
 mod pacing;
+pub mod contacts;
+pub use pacing::{SpeedMode,SpeedSettings};
 mod resume;
 pub mod qr;
 mod router;
@@ -16,7 +18,7 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::{timeout, Instant}};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 const SERVER_NAME: &str = "perforator.invalid";
-const MAGIC: &[u8; 8] = b"PERFOR03";
+const MAGIC: &[u8; 8] = b"PERFOR04";
 const IDLE: Duration = Duration::from_secs(30);
 const BUF: usize = 512 * 1024;
 // Bulk transfer timeout measures absence of progress, not time to finish a block.
@@ -28,7 +30,7 @@ pub enum Role { Send, Receive }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invite { version: u8, role: Role, token: String, candidates: Vec<SocketAddr>, certificate: Option<String> }
-pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String, bbr: bool, adaptive: bool, #[cfg(test)] interrupt_after:Option<u64> }
+pub struct Session { socket: UdpSocket, mode: IpMode, invite: Invite, secret_key: Option<Vec<u8>>, lease: Option<MappingLease>, _router: Option<router::RenewingLease>, diagnosis: String, speed: SpeedSettings, contact: Option<(PathBuf,String)>, #[cfg(test)] interrupt_after:Option<u64> }
 pub type Reporter = dyn Fn(String) + Send + Sync;
 fn token() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); STANDARD.encode(b) }
 fn valid_addr(a: SocketAddr) -> bool {
@@ -38,14 +40,11 @@ fn valid_addr(a: SocketAddr) -> bool {
 fn parse_invite(s: &str) -> Result<Invite> {
     ensure!(s.len()<=16384, "Слишком большой файл соединения");
     let x:Invite=serde_json::from_str(s).context("Неверный формат приглашения")?;
-    ensure!(x.version==3,"Для докачки обновите оба устройства до 0.8.0 и создайте новые приглашения.");
+    ensure!(x.version==4,"Обновите оба устройства до 0.9.0 и создайте новые приглашения.");
     ensure!(STANDARD.decode(&x.token)?.len()==32,"Некорректный ключ сеанса");
     ensure!(!x.candidates.is_empty() && x.candidates.len()<=12 && x.candidates.iter().all(|a|valid_addr(*a)),"Некорректные адреса");
-    match (x.role,&x.certificate) {
-        (Role::Receive,Some(c)) => { ensure!(STANDARD.decode(c)?.len()<=4096,"Слишком большой сертификат"); },
-        (Role::Send,None) => {},
-        _ => bail!("Некорректная роль/сертификат")
-    }
+    let cert=STANDARD.decode(x.certificate.as_ref().context("Нет сертификата участника")?)?;
+    ensure!(!cert.is_empty()&&cert.len()<=4096,"Некорректный сертификат");
     Ok(x)
 }
 impl Session {
@@ -105,14 +104,14 @@ impl Session {
         let mut diagnosis=diagnose(mode,&local,&observations,&notes,stun.trim().is_empty());
         if !router_note.is_empty(){diagnosis.push('\n');diagnosis.push_str(&router_note);}
         let lease=MappingLease::start(&socket,mode,&servers)?;
-        let (certificate,secret_key)=if role==Role::Receive {
-            let cert=rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
-            (Some(STANDARD.encode(cert.cert.der())),Some(cert.key_pair.serialize_der()))
-        } else {(None,None)};
-        Ok(Self{socket,mode,invite:Invite{version:3,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis,bbr:false,adaptive:false,#[cfg(test)] interrupt_after:None})
+        // Both sides have a certificate so a saved contact can reverse direction.
+        let cert=rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
+        let (certificate,secret_key)=(Some(STANDARD.encode(cert.cert.der())),Some(cert.key_pair.serialize_der()));
+        Ok(Self{socket,mode,invite:Invite{version:4,role,token:token(),candidates,certificate},secret_key,lease,_router:router_lease,diagnosis,speed:SpeedSettings::default(),contact:None,#[cfg(test)] interrupt_after:None})
     }
-    pub fn set_bbr(&mut self,enabled:bool){self.bbr=enabled;}
-    pub fn set_adaptive(&mut self,enabled:bool){self.adaptive=enabled;}
+    pub fn set_bbr(&mut self,enabled:bool){self.speed.mode=if enabled{SpeedMode::Fast}else{SpeedMode::Stable};}
+    pub fn set_adaptive(&mut self,enabled:bool){if enabled{self.speed.mode=SpeedMode::Auto;}}
+    pub fn set_speed(&mut self,speed:SpeedSettings)->Result<()>{speed.validate()?;self.speed=speed;Ok(())}
     pub fn diagnosis(&self)->&str { &self.diagnosis }
     pub fn configuration(&self)->Result<String>{ Ok(serde_json::to_string_pretty(&self.invite)?) }
     pub fn run(self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter)->Result<PathBuf>{
@@ -152,20 +151,19 @@ impl Session {
         let sock=socket2::SockRef::from(&self.socket);
         let _=sock.set_recv_buffer_size(4*1024*1024);
         let _=sock.set_send_buffer_size(4*1024*1024);
-        report(format!("UDP-буферы: приём {}, отправка {}; QUIC: {}",sock.recv_buffer_size().map(|n|progress::format_bytes(n as u64)).unwrap_or_else(|_|"неизвестно".into()),sock.send_buffer_size().map(|n|progress::format_bytes(n as u64)).unwrap_or_else(|_|"неизвестно".into()),if self.bbr{"BBR (эксперимент)"}else{"CUBIC"}));
+        report(format!("UDP-буферы: приём {}, отправка {}; QUIC: {}",sock.recv_buffer_size().map(|n|progress::format_bytes(n as u64)).unwrap_or_else(|_|"неизвестно".into()),sock.send_buffer_size().map(|n|progress::format_bytes(n as u64)).unwrap_or_else(|_|"неизвестно".into()),self.speed.mode.label()));
         drop(sock);
         let server=if role==Role::Receive {
             let cert=CertificateDer::from(STANDARD.decode(self.invite.certificate.as_ref().unwrap())?);
             let key=PrivatePkcs8KeyDer::from(self.secret_key.unwrap());
             let mut cfg=quinn::ServerConfig::with_single_cert(vec![cert],key.into())?;
-            let tr=transport(self.bbr)?; cfg.transport=Arc::new(tr); Some(cfg)
+            let tr=transport(false)?; cfg.transport=Arc::new(tr); Some(cfg)
         } else {None};
         let mut endpoint=quinn::Endpoint::new(quinn::EndpointConfig::default(),server,self.socket.try_clone()?,Arc::new(quinn::TokioRuntime))?;
-        if role==Role::Send {
-            let mut roots=rustls::RootCertStore::empty(); roots.add(CertificateDer::from(STANDARD.decode(peer.certificate.as_ref().unwrap())?))?;
-            let mut cfg=quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
-            let tr=transport(self.bbr)?; cfg.transport_config(Arc::new(tr)); endpoint.set_default_client_config(cfg);
-        }
+        let roots=if role==Role::Send{
+            let mut roots=rustls::RootCertStore::empty();roots.add(CertificateDer::from(STANDARD.decode(peer.certificate.as_ref().unwrap())?))?;
+            Some(Arc::new(roots))
+        }else{None};
         let probe_socket=self.socket;probe_socket.set_nonblocking(true)?;
         let targets=Arc::new(std::sync::Mutex::new(peers.clone()));
         let probe_targets=targets.clone();let mode=self.mode;
@@ -182,12 +180,20 @@ impl Session {
         #[cfg(test)] let mut interrupt=self.interrupt_after;
         #[cfg(not(test))] let mut interrupt=None;
         let mut last_error=anyhow!("Не удалось установить соединение");
+        let mut failures=0u32;
         // Retain UDP endpoint, certificate, tokens and router lease over retries.
         for attempt in 0..=12u32 {
             if attempt>0{
                 let wait=(1u64<<attempt.min(3)).min(8);
                 report(format!("Переподключение {attempt}/12 через {wait} с. Проверенные блоки сохранены."));
                 tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+            let speed=self.speed.for_attempt(failures);
+            if let Some(roots)=&roots{
+                let mut cfg=quinn::ClientConfig::with_root_certificates(roots.clone())?;
+                cfg.transport_config(Arc::new(transport(speed.mode==SpeedMode::Fast)?));
+                endpoint.set_default_client_config(cfg);
+                report(format!("Режим отправки: {} · {}{}",speed.mode.label(),if speed.mode==SpeedMode::Fast{"BBR"}else{"CUBIC"},if speed.limit_mbps>0.0{format!(" · лимит {:.2} Мбит/с",speed.limit_mbps)}else{String::new()}));
             }
             report("Установка защищённого QUIC-канала (до 30 секунд)…".into());
             let (conn,mut tx,mut rx)=match connect_attempt(&endpoint,role,&self.invite,&peer,&peers).await{
@@ -201,14 +207,17 @@ impl Session {
             }
             report(format!("Прямой защищённый канал: {remote}"));
             let result=if let Some(source)=source.as_ref(){
-                resume::send(source,&mut tx,&mut rx,&conn,self.adaptive,report).await.map(|_|path.to_path_buf())
+                resume::send(source,&mut tx,&mut rx,&conn,speed,failures,report).await.map(|sample|(path.to_path_buf(),sample))
             }else{
-                resume::receive(path,&mut tx,&mut rx,&conn,&mut interrupt,report).await
+                resume::receive(path,&mut tx,&mut rx,&conn,&mut interrupt,report).await.map(|p|(p,None))
             };
             let stats=conn.stats().path;
             report(format!("QUIC: RTT {:.1} мс, потеряно пакетов {}/{}, окно перегрузки {}",stats.rtt.as_secs_f64()*1000.0,stats.lost_packets,stats.sent_packets,progress::format_bytes(stats.cwnd)));
             match result{
-                Ok(path)=>{
+                Ok((path,sample))=>{
+                    if let (Some((book,id)),Some(rate))=(&self.contact,sample){
+                        if let Err(e)=contacts::record_success(book,id,speed,rate){report(format!("Контакты: не удалось сохранить статистику ({e})"));}
+                    }
                     // Receiver already finished its ACK stream; allow acknowledgements
                     // to drain before closing the connection.
                     let _=timeout(Duration::from_secs(5),tx.stopped()).await;
@@ -221,6 +230,7 @@ impl Session {
                     report(format!("Попытка прервана: {e:#}; QUIC: {:?}",conn.close_reason()));
                     conn.close(1u32.into(),b"retry");
                     if e.downcast_ref::<resume::Fatal>().is_some(){return Err(e);}
+                    failures=failures.saturating_add(1);
                     last_error=e;
                 }
             }
