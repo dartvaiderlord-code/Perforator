@@ -1,0 +1,181 @@
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::{timeout, Instant}};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+
+const SERVER_NAME: &str = "perforator.invalid";
+const MAGIC: &[u8; 8] = b"PERFOR01";
+const IDLE: Duration = Duration::from_secs(30);
+const CONNECT: Duration = Duration::from_secs(120);
+const BUF: usize = 128 * 1024;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum Role { Send, Receive }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invite { version: u8, role: Role, token: String, candidates: Vec<SocketAddr>, certificate: Option<String> }
+pub struct Session { socket: UdpSocket, invite: Invite, secret_key: Option<Vec<u8>> }
+pub type Reporter = dyn Fn(String) + Send + Sync;
+fn token() -> String { let mut b=[0u8;32]; OsRng.fill_bytes(&mut b); STANDARD.encode(b) }
+fn valid_addr(a: SocketAddr) -> bool {
+    a.port()!=0 && !a.ip().is_unspecified() && !a.ip().is_multicast() && a.ip()!=IpAddr::V4(Ipv4Addr::BROADCAST)
+        && !matches!(a.ip(), IpAddr::V6(v) if v.segments()[0] & 0xffc0 == 0xfe80)
+}
+fn parse_invite(s: &str) -> Result<Invite> {
+    ensure!(s.len()<=16384, "Слишком большой файл соединения");
+    let x:Invite=serde_json::from_str(s).context("Неверный формат приглашения")?;
+    ensure!(x.version==1,"Несовместимая версия");
+    ensure!(STANDARD.decode(&x.token)?.len()==32,"Некорректный ключ сеанса");
+    ensure!(!x.candidates.is_empty() && x.candidates.len()<=12 && x.candidates.iter().all(|a|valid_addr(*a)),"Некорректные адреса");
+    match (x.role,&x.certificate) {
+        (Role::Receive,Some(c)) => { ensure!(STANDARD.decode(c)?.len()<=4096,"Слишком большой сертификат"); },
+        (Role::Send,None) => {},
+        _ => bail!("Некорректная роль/сертификат")
+    }
+    Ok(x)
+}
+impl Session {
+    pub fn create(role:Role, ipv6:bool, port:u16, manual:&str, stun:&str) -> Result<Self> {
+        let bind = if ipv6 { SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(),port) } else { SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(),port) };
+        let socket=UdpSocket::bind(bind).context("Не удалось открыть UDP-порт")?;
+        let port=socket.local_addr()?.port();
+        let mut candidates=Vec::new();
+        for addr in manual.split(|c:char| c==',' || c==';' || c.is_whitespace()).filter(|s|!s.is_empty()) {
+            let a:SocketAddr=addr.parse().context("Введите IP:порт (IPv6 в квадратных скобках)")?;
+            ensure!(a.is_ipv6()==ipv6 && valid_addr(a),"Адрес не соответствует выбранному семейству IP");
+            if !candidates.contains(&a) { candidates.push(a); }
+        }
+        if !stun.trim().is_empty() {
+            let a:SocketAddr=stun.trim().parse().context("STUN: нужен числовой IP:порт")?;
+            ensure!(a.is_ipv6()==ipv6 && valid_addr(a),"STUN: неверное семейство IP");
+            let mapped=stun_binding(&socket,a)?;
+            if !candidates.contains(&mapped) { candidates.push(mapped); }
+        }
+        if let Ok(interfaces)=if_addrs::get_if_addrs() {
+            for i in interfaces { let a=SocketAddr::new(i.ip(),port); if a.is_ipv6()==ipv6 && valid_addr(a) && !a.ip().is_loopback() && !candidates.contains(&a) { candidates.push(a); } }
+        }
+        candidates.truncate(12);
+        ensure!(!candidates.is_empty(),"Не найден подходящий IP. Укажите адрес вручную.");
+        let (certificate,secret_key)=if role==Role::Receive {
+            let cert=rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
+            (Some(STANDARD.encode(cert.cert.der())),Some(cert.key_pair.serialize_der()))
+        } else {(None,None)};
+        Ok(Self{socket,invite:Invite{version:1,role,token:token(),candidates,certificate},secret_key})
+    }
+    pub fn configuration(&self)->Result<String>{ Ok(serde_json::to_string_pretty(&self.invite)?) }
+    pub fn run(self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter)->Result<PathBuf>{
+        let peer=parse_invite(peer_json)?;
+        ensure!(peer.role!=self.invite.role,"Один участник должен отправлять, другой получать");
+        let ipv6=self.socket.local_addr()?.is_ipv6();
+        let peers:Vec<_>=peer.candidates.iter().copied().filter(|a|a.is_ipv6()==ipv6).collect();
+        ensure!(!peers.is_empty(),"Нет адресов одного семейства IP");
+        let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        rt.block_on(async {
+            let work=self.transfer(peer,peers,path,report);
+            tokio::select! { result=work=>result, _=async { while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(100)).await; } }=>Err(anyhow!("Отменено")) }
+        })
+    }
+    async fn transfer(self, peer:Invite, peers:Vec<SocketAddr>, path:&Path, report:&Reporter)->Result<PathBuf>{
+        let role=self.invite.role;
+        let server=if role==Role::Receive {
+            let cert=CertificateDer::from(STANDARD.decode(self.invite.certificate.as_ref().unwrap())?);
+            let key=PrivatePkcs8KeyDer::from(self.secret_key.unwrap());
+            let mut cfg=quinn::ServerConfig::with_single_cert(vec![cert],key.into())?;
+            let mut tr=quinn::TransportConfig::default(); tr.max_idle_timeout(Some(IDLE.try_into()?)); tr.keep_alive_interval(Some(Duration::from_secs(5))); tr.max_concurrent_bidi_streams(1u32.into()); tr.max_concurrent_uni_streams(0u32.into()); cfg.transport=Arc::new(tr); Some(cfg)
+        } else {None};
+        let mut endpoint=quinn::Endpoint::new(quinn::EndpointConfig::default(),server,self.socket.try_clone()?,Arc::new(quinn::TokioRuntime))?;
+        if role==Role::Send {
+            let mut roots=rustls::RootCertStore::empty(); roots.add(CertificateDer::from(STANDARD.decode(peer.certificate.as_ref().unwrap())?))?;
+            let mut cfg=quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
+            let mut tr=quinn::TransportConfig::default(); tr.max_idle_timeout(Some(IDLE.try_into()?)); tr.keep_alive_interval(Some(Duration::from_secs(5))); cfg.transport_config(Arc::new(tr)); endpoint.set_default_client_config(cfg);
+        }
+        let probe_socket=self.socket; probe_socket.set_nonblocking(true)?;
+        let probe_peers=peers.clone();
+        let punch=tokio::spawn(async move { loop { for a in &probe_peers { let _=probe_socket.send_to(b"\x00PF-PUNCH-v1",a); } tokio::time::sleep(Duration::from_millis(700)).await; } });
+        struct Abort(tokio::task::JoinHandle<()>); impl Drop for Abort {fn drop(&mut self){self.0.abort();}}
+        let guard=Abort(punch);
+        report("Поиск прямого соединения (до 120 секунд)…".into());
+        let deadline=Instant::now()+CONNECT;
+        let (conn, mut tx, mut rx)=if role==Role::Send {
+            let conn=loop {
+                if Instant::now()>=deadline {bail!("Прямое соединение не установлено. Проверьте NAT, адреса и межсетевой экран.");}
+                let mut tasks=tokio::task::JoinSet::new();
+                for a in &peers { if let Ok(attempt)=endpoint.connect(*a,SERVER_NAME) { tasks.spawn(async move {timeout(Duration::from_secs(5),attempt).await.ok().and_then(|r|r.ok())}); } }
+                let mut winner=None;
+                while let Some(r)=tasks.join_next().await {if let Ok(Some(c))=r { winner=Some(c); break; }}
+                tasks.abort_all(); if let Some(c)=winner {break c;} tokio::time::sleep(Duration::from_millis(300)).await;
+            };
+            let (mut tx,mut rx)=timeout(IDLE,conn.open_bi()).await??;
+            tx.write_all(MAGIC).await?; tx.write_all(&STANDARD.decode(&self.invite.token)?).await?; tx.write_all(&STANDARD.decode(&peer.token)?).await?;
+            let mut ack=[0u8;1]; timeout(IDLE,rx.read_exact(&mut ack)).await??; ensure!(ack==[1],"Приглашение отклонено");
+            (conn,tx,rx)
+        } else {
+            loop {
+                let incoming=timeout(deadline.saturating_duration_since(Instant::now()),endpoint.accept()).await.context("Прямое соединение не установлено")?.context("Сокет закрыт")?;
+                let attempt=async {
+                    let conn=incoming.await?; let (mut tx,mut rx)=conn.accept_bi().await?;
+                    let mut auth=[0u8;72]; rx.read_exact(&mut auth).await?;
+                    ensure!(&auth[..8]==MAGIC && bool::from(auth[8..40].ct_eq(&STANDARD.decode(&peer.token)?)) && bool::from(auth[40..72].ct_eq(&STANDARD.decode(&self.invite.token)?)),"Неверный ключ сеанса");
+                    tx.write_all(&[1]).await?; Ok::<_,anyhow::Error>((conn,tx,rx))
+                };
+                if let Ok(Ok(v))=timeout(Duration::from_secs(8).min(deadline.saturating_duration_since(Instant::now())),attempt).await { break v; }
+            }
+        };
+        drop(guard);
+        report(format!("Прямой защищённый канал: {}",conn.remote_address()));
+        let result=if role==Role::Send {send_file(path,&mut tx,&mut rx,report).await?;path.to_path_buf()} else {receive_file(path,&mut tx,&mut rx,report).await?};
+        if role==Role::Receive { tx.finish()?; } let _=timeout(Duration::from_secs(5),tx.stopped()).await;
+        conn.close(0u32.into(),b"done"); let _=timeout(Duration::from_secs(5),endpoint.wait_idle()).await;
+        Ok(result)
+    }
+}
+#[derive(Serialize,Deserialize)]
+struct Header { name:String, size:u64 }
+fn safe_name(s:&str)->String {
+    let s:String=s.chars().map(|c|if c.is_control() || "<>:\"/\\|?*".contains(c) {'_'}else{c}).take(100).collect();
+    let s=s.trim_matches(|c|c==' '||c=='.');
+    format!("PF_{}",if s.is_empty(){"file"}else{s})
+}
+async fn send_file(path:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,report:&Reporter)->Result<()> {
+    let mut f=tokio::fs::File::open(path).await?; let meta=f.metadata().await?; ensure!(meta.is_file(),"Нужен обычный файл");
+    let header=Header{name:path.file_name().and_then(|v|v.to_str()).unwrap_or("file").into(),size:meta.len()};
+    let data=serde_json::to_vec(&header)?; ensure!(data.len()<=4096,"Слишком длинное имя"); tx.write_all(&(data.len() as u32).to_be_bytes()).await?;tx.write_all(&data).await?;
+    let mut ack=[0]; timeout(IDLE,rx.read_exact(&mut ack)).await??;ensure!(ack==[2],"Получатель не готов");
+    let mut buf=vec![0;BUF];let mut left=header.size;let mut hash=blake3::Hasher::new();let mut last=Instant::now();
+    while left>0 {let n=left.min(BUF as u64) as usize; f.read_exact(&mut buf[..n]).await?; hash.update(&buf[..n]);timeout(IDLE,tx.write_all(&buf[..n])).await??;left-=n as u64; if last.elapsed()>=Duration::from_millis(250){report(format!("Передано: {} / {} байт",header.size-left,header.size));last=Instant::now();}}
+    tx.write_all(hash.finalize().as_bytes()).await?;tx.finish()?;
+    timeout(IDLE,rx.read_exact(&mut ack)).await??;ensure!(ack==[3],"Нет подтверждения целостности");report(format!("Передано и проверено: {} байт",header.size));Ok(())
+}
+async fn receive_file(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,report:&Reporter)->Result<PathBuf>{
+    let mut len=[0u8;4];timeout(IDLE,rx.read_exact(&mut len)).await??;let len=u32::from_be_bytes(len) as usize;ensure!((1..=4096).contains(&len),"Неверный заголовок");let mut data=vec![0;len];timeout(IDLE,rx.read_exact(&mut data)).await??;let h:Header=serde_json::from_slice(&data)?;
+    ensure!(dir.is_dir(),"Папка назначения не существует");let target=dir.join(safe_name(&h.name));ensure!(!target.exists(),"Файл назначения уже существует");
+    let temp=tempfile::NamedTempFile::new_in(dir)?;let mut f=tokio::fs::File::from_std(temp.reopen()?);
+    report(format!("Получаем {} ({} байт)",h.name,h.size));tx.write_all(&[2]).await?;
+    let mut buf=vec![0;BUF];let mut left=h.size;let mut hash=blake3::Hasher::new();let mut last=Instant::now();
+    while left>0 {let n=left.min(BUF as u64) as usize;timeout(IDLE,rx.read_exact(&mut buf[..n])).await??;f.write_all(&buf[..n]).await?;hash.update(&buf[..n]);left-=n as u64;if last.elapsed()>=Duration::from_millis(250){report(format!("Получено: {} / {} байт",h.size-left,h.size));last=Instant::now();}}
+    let mut expected=[0u8;32];timeout(IDLE,rx.read_exact(&mut expected)).await??;ensure!(bool::from(expected.ct_eq(hash.finalize().as_bytes())),"Контрольная сумма не совпала");let mut extra=[0];ensure!(timeout(IDLE,rx.read(&mut extra)).await??.is_none(),"Лишние данные в потоке");
+    f.flush().await?;f.sync_all().await?;drop(f);temp.persist_noclobber(&target).map_err(|e|e.error)?;tx.write_all(&[3]).await?;report(format!("Получено и проверено: {} байт",h.size));Ok(target)
+}
+fn stun_binding(socket:&UdpSocket,server:SocketAddr)->Result<SocketAddr>{
+    let mut request=[0u8;20];request[..2].copy_from_slice(&1u16.to_be_bytes());request[4..8].copy_from_slice(&0x2112a442u32.to_be_bytes());OsRng.fill_bytes(&mut request[8..]);
+    socket.set_read_timeout(Some(Duration::from_millis(700)))?;
+    let result=(|| {let mut data=[0u8;2048];for _ in 0..3 {socket.send_to(&request,server)?;let deadline=std::time::Instant::now()+Duration::from_millis(700);while std::time::Instant::now()<deadline {match socket.recv_from(&mut data){Ok((n,from)) if from==server=>{if let Ok(a)=parse_stun(&request,&data[..n]) {return Ok(a);}},Ok(_)=>{},Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut)=>break,Err(e)=>return Err(e.into())}}}bail!("STUN не ответил; проверьте адрес или отключите STUN")})();socket.set_read_timeout(None)?;result
+}
+fn parse_stun(req:&[u8;20],data:&[u8])->Result<SocketAddr>{
+    ensure!(data.len()>=20 && data[..2]==[1,1] && data[4..20]==req[4..20],"Не тот STUN ответ");let end=20+u16::from_be_bytes([data[2],data[3]]) as usize;ensure!(end<=data.len() && end%4==0,"Обрезанный STUN ответ");let mut i=20;
+    while i+4<=end {let kind=u16::from_be_bytes([data[i],data[i+1]]);let len=u16::from_be_bytes([data[i+2],data[i+3]]) as usize;i+=4;ensure!(i+len<=end,"Обрезанный атрибут");let b=&data[i..i+len];if kind==0x20 && b.len()>=4 {let port=u16::from_be_bytes([b[2],b[3]])^0x2112;let ip=match (b[1],b.len()){(1,8)=>IpAddr::V4(Ipv4Addr::new(b[4]^req[4],b[5]^req[5],b[6]^req[6],b[7]^req[7])),(2,20)=>{let mut bytes=[0u8;16];for j in 0..16 {bytes[j]=b[j+4]^req[j+4];}IpAddr::V6(Ipv6Addr::from(bytes))},_=>bail!("Неверный XOR-MAPPED-ADDRESS")};let a=SocketAddr::new(ip,port);ensure!(valid_addr(a),"Неверный внешний адрес");return Ok(a);}i+=(len+3)&!3;}
+    bail!("Нет XOR-MAPPED-ADDRESS")
+}
+#[cfg(target_os="android")]
+mod android;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn sanitizes_names(){assert_eq!(safe_name("../../CON"),"PF__.._CON");assert_eq!(safe_name("NUL"),"PF_NUL");assert!(!safe_name("a/b\\c").contains('/'));}
+    #[test] fn stun_parser(){let mut req=[0;20];req[4..8].copy_from_slice(&[0x21,0x12,0xa4,0x42]);let mut reply=req.to_vec();reply[..4].copy_from_slice(&[1,1,0,12]);reply.extend_from_slice(&[0,0x20,0,8,0,1,0x32,0x9a,0xe1,0x12,0xa6,0x43]);assert_eq!(parse_stun(&req,&reply).unwrap(),"192.0.2.1:5000".parse().unwrap());assert!(parse_stun(&req,&reply[..30]).is_err());}
+    #[test] fn local_transfer(){let dir=tempfile::tempdir().unwrap();let src=dir.path().join("test.bin");let dest=dir.path().join("receive");std::fs::create_dir(&dest).unwrap();let bytes=vec![42u8;350_123];std::fs::write(&src,&bytes).unwrap();let mut a=Session::create(Role::Send,false,0,"127.0.0.1:9","").unwrap();let mut b=Session::create(Role::Receive,false,0,"127.0.0.1:9","").unwrap();a.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),a.socket.local_addr().unwrap().port())];b.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),b.socket.local_addr().unwrap().port())];let aj=a.configuration().unwrap();let bj=b.configuration().unwrap();let receiver=std::thread::spawn(move||b.run(&aj,&dest,Arc::new(AtomicBool::new(false)),&|_|{}));a.run(&bj,&src,Arc::new(AtomicBool::new(false)),&|_|{}).unwrap();let got=receiver.join().unwrap().unwrap();assert_eq!(std::fs::read(got).unwrap(),bytes);}
+}
