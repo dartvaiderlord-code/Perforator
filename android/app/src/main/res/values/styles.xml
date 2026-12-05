@@ -11,4 +11,16 @@
         <item name="android:colorControlNormal">#9FA8B2</item>
         <item name="android:colorControlActivated">#FFAE4D</item>
     </style>
+    <style name="PerforatorLightTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#FFAE4D</item>
+        <item name="android:windowBackground">#F3F4F6</item>
+        <item name="android:colorBackground">#F3F4F6</item>
+        <item name="android:statusBarColor">#F3F4F6</item>
+        <item name="android:navigationBarColor">#F3F4F6</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorControlNormal">#525B66</item>
+        <item name="android:colorControlActivated">#FFAE4D</item>
+    </style>
 </resources>

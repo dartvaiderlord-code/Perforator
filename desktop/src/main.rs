@@ -5,8 +5,8 @@ mod ui_style;
 use ui_style::{Page,mode_name,card,primary};
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
 enum Event { ContactPrepared(Result<(Session,String,String,View,SpeedSettings),String>), QrRead(Result<String,String>), Prepared(Result<(Session,String),String>), Status(String), Done(String) }
-struct App { pause:Arc<AtomicBool>, remote_pause:bool, pause_pending:bool, file_name:String, details_open:bool, storage_entries:Vec<perforator_core::storage::Entry>, page:Page, logo:Option<egui::TextureHandle>, storage_dir:Option<PathBuf>, network_open:bool, progress:Option<Progress>, transferring:bool, speed_mode:SpeedMode, limit:String, limit_mb:bool, book_path:Option<PathBuf>, book:Vec<View>, book_open:bool, nick:String, active_contact:Option<String>, avatars:std::collections::HashMap<String,egui::TextureHandle>, qr_texture:Option<egui::TextureHandle>, qr_visible:bool, role:Role, ipv6:bool, open_router:bool, predict:bool, scheduled:String, log:Vec<String>, port:String, manual:String, stun:String, own:String, peer:String, path:Option<PathBuf>, session:Option<Session>, status:String, busy:bool, cancel:Arc<AtomicBool>, tx:mpsc::Sender<Event>, rx:mpsc::Receiver<Event> }
-impl Default for App{fn default()->Self{let(tx,rx)=mpsc::channel();Self{pause:Arc::new(AtomicBool::new(false)),remote_pause:false,pause_pending:false,file_name:String::new(),details_open:false,storage_entries:Vec::new(),page:Page::Transfer,logo:None,storage_dir:None,network_open:false,progress:None,transferring:false,speed_mode:SpeedMode::Stable,limit:String::new(),limit_mb:false,book_path:dirs::data_local_dir().map(|p|p.join("Perforator").join("contacts.json")),book:Vec::new(),book_open:false,nick:String::new(),active_contact:None,avatars:std::collections::HashMap::new(),qr_texture:None,qr_visible:false,role:Role::Send,ipv6:false,open_router:false,predict:false,scheduled:String::new(),log:Vec::new(),port:"0".into(),manual:String::new(),stun:String::new(),own:String::new(),peer:String::new(),path:None,session:None,status:"Готово".into(),busy:false,cancel:Arc::new(AtomicBool::new(false)),tx,rx}}}
+struct App { light_theme:bool, pause:Arc<AtomicBool>, remote_pause:bool, pause_pending:bool, file_name:String, details_open:bool, storage_entries:Vec<perforator_core::storage::Entry>, page:Page, logo:Option<egui::TextureHandle>, storage_dir:Option<PathBuf>, network_open:bool, progress:Option<Progress>, transferring:bool, speed_mode:SpeedMode, limit:String, limit_mb:bool, book_path:Option<PathBuf>, book:Vec<View>, book_open:bool, nick:String, active_contact:Option<String>, avatars:std::collections::HashMap<String,egui::TextureHandle>, qr_texture:Option<egui::TextureHandle>, qr_visible:bool, role:Role, ipv6:bool, open_router:bool, predict:bool, scheduled:String, log:Vec<String>, port:String, manual:String, stun:String, own:String, peer:String, path:Option<PathBuf>, session:Option<Session>, status:String, busy:bool, cancel:Arc<AtomicBool>, tx:mpsc::Sender<Event>, rx:mpsc::Receiver<Event> }
+impl Default for App{fn default()->Self{let(tx,rx)=mpsc::channel();Self{light_theme:ui_style::load_theme(),pause:Arc::new(AtomicBool::new(false)),remote_pause:false,pause_pending:false,file_name:String::new(),details_open:false,storage_entries:Vec::new(),page:Page::Transfer,logo:None,storage_dir:None,network_open:false,progress:None,transferring:false,speed_mode:SpeedMode::Stable,limit:String::new(),limit_mb:false,book_path:dirs::data_local_dir().map(|p|p.join("Perforator").join("contacts.json")),book:Vec::new(),book_open:false,nick:String::new(),active_contact:None,avatars:std::collections::HashMap::new(),qr_texture:None,qr_visible:false,role:Role::Send,ipv6:false,open_router:false,predict:false,scheduled:String::new(),log:Vec::new(),port:"0".into(),manual:String::new(),stun:String::new(),own:String::new(),peer:String::new(),path:None,session:None,status:"Готово".into(),busy:false,cancel:Arc::new(AtomicBool::new(false)),tx,rx}}}
 impl App{
     fn settings(&self)->anyhow::Result<SpeedSettings>{SpeedSettings::parse(self.speed_mode,&self.limit,self.limit_mb)}
     fn apply_settings(&mut self,s:SpeedSettings){self.speed_mode=s.mode;self.limit=if s.limit_mbps>0.0{s.limit_mbps.to_string()}else{String::new()};self.limit_mb=false;}
@@ -122,11 +122,11 @@ impl App{
     }
     fn settings_page(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         card(ui,|ui|{
-            ui.label(egui::RichText::new("СКОРОСТЬ ПЕРЕДАЧИ").small().color(ui_style::MUTED));
+            ui.label(egui::RichText::new("СКОРОСТЬ ПЕРЕДАЧИ").small().color(ui_style::muted()));
             for mode in [SpeedMode::Stable,SpeedMode::Auto,SpeedMode::Fast]{
                 let selected=self.speed_mode==mode;
                 let btn=egui::Button::new(egui::RichText::new(mode_name(mode)).strong())
-                    .fill(ui_style::CARD).stroke(egui::Stroke::new(1.0,if selected{ui_style::ACCENT}else{ui_style::BORDER}));
+                    .fill(ui_style::card_color()).stroke(egui::Stroke::new(1.0,if selected{ui_style::ACCENT}else{ui_style::border()}));
                 if ui.add_sized([ui.available_width(),43.0],btn).clicked(){self.speed_mode=mode;}
             }
             ui.add_space(8.0);
@@ -140,6 +140,16 @@ impl App{
         });
         ui.add_space(12.0);
         card(ui,|ui|{
+            ui.horizontal(|ui|{
+                ui.strong("Оформление");
+                let before=self.light_theme;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    ui.selectable_value(&mut self.light_theme,false,"Тёмная");
+                    ui.selectable_value(&mut self.light_theme,true,"Светлая");
+                });
+                if before!=self.light_theme{ui_style::save_theme(self.light_theme);ui_style::install(ctx,self.light_theme);}
+            });
+            ui.separator();
             ui.horizontal(|ui|{ui.strong("Расширенные настройки сети");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button("Открыть").clicked(){self.network_open=true;}});});
             ui.separator();
             ui.collapsing("Диагностика и журнал",|ui|{
@@ -218,7 +228,7 @@ impl App{
                 ui.vertical(|ui|{
                     let nick=self.active_contact.as_ref().and_then(|id|self.book.iter().find(|c|&c.id==id)).map(|v|v.nick.as_str()).unwrap_or("Абонент");
                     ui.strong(nick);
-                    ui.label(egui::RichText::new(format!("{} · {}",if self.role==Role::Send{"Отправка"}else{"Получение"},if self.file_name.is_empty(){"Файл"}else{&self.file_name})).color(ui_style::MUTED));
+                    ui.label(egui::RichText::new(format!("{} · {}",if self.role==Role::Send{"Отправка"}else{"Получение"},if self.file_name.is_empty(){"Файл"}else{&self.file_name})).color(ui_style::muted()));
                 });
             });
             ui.add_space(12.0);
@@ -237,12 +247,12 @@ impl App{
                     ui_style::stat(&mut cols[2],if verified{"Проверен"}else{"BLAKE3"},"Целостность");
                 });
             }else{ui.spinner();ui.label("Подключение и подготовка файла");}
-            ui.label(egui::RichText::new(self.status.lines().next().unwrap_or("")).color(ui_style::MUTED));
+            ui.label(egui::RichText::new(self.status.lines().next().unwrap_or("")).color(ui_style::muted()));
             ui.horizontal_wrapped(|ui|{
                 if self.transferring{
                     let can_pause=self.progress.as_ref().is_some_and(|p|p.done<p.total)&&!self.remote_pause&&!self.pause_pending;
                     if paused{
-                        if ui.add_enabled(!self.pause_pending,egui::Button::new("Продолжить").fill(ui_style::RAISED)).clicked(){self.pause.store(false,Ordering::Release);}
+                        if ui.add_enabled(!self.pause_pending,egui::Button::new("Продолжить").fill(ui_style::raised())).clicked(){self.pause.store(false,Ordering::Release);}
                     }else if ui.add_enabled(can_pause,egui::Button::new("Пауза")).clicked(){self.pause_pending=true;self.pause.store(true,Ordering::Release);}
                     if ui.button("Отмена").clicked(){self.cancel.store(true,Ordering::Release);}
                 }else{
@@ -276,7 +286,7 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
         self.refresh_book();
     }
     egui::SidePanel::left("navigation").exact_width(205.0).resizable(false)
-        .frame(egui::Frame::new().fill(ui_style::CARD).inner_margin(16)).show(ctx,|ui|{
+        .frame(egui::Frame::new().fill(ui_style::card_color()).inner_margin(16)).show(ctx,|ui|{
         ui.horizontal(|ui|{if let Some(t)=&self.logo{ui.image((t.id(),egui::vec2(37.0,37.0)));}ui.label(egui::RichText::new("Перфоратор").size(19.0).strong());});
         ui.add_space(25.0);
         for page in Page::ALL{
@@ -287,23 +297,23 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
             ui.add_space(4.0);
         }
     });
-    egui::TopBottomPanel::top("header").frame(egui::Frame::new().fill(ui_style::BG).inner_margin(18)).show(ctx,|ui|{
+    egui::TopBottomPanel::top("header").frame(egui::Frame::new().fill(ui_style::bg()).inner_margin(18)).show(ctx,|ui|{
         ui.horizontal(|ui|{
             ui.label(egui::RichText::new(self.page.title()).size(24.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                egui::Frame::new().fill(ui_style::RAISED).corner_radius(16).inner_margin(8).show(ui,|ui|{
+                egui::Frame::new().fill(ui_style::raised()).corner_radius(16).inner_margin(8).show(ui,|ui|{
                     ui.horizontal(|ui|{ui.colored_label(ui_style::GREEN,"●");ui.label(mode_name(self.speed_mode));});
                 });
             });
         });
     });
     if self.page!=Page::Transfer||(!self.transferring&&self.progress.is_none()){
-        egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(ui_style::CARD).inner_margin(12)).show(ctx,|ui|{
+        egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(ui_style::card_color()).inner_margin(12)).show(ctx,|ui|{
             ui.label(self.status.lines().next().unwrap_or("Готово"));
             if self.transferring&&ui.button("К передаче").clicked(){self.page=Page::Transfer;}
         });
     }
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(ui_style::BG).inner_margin(24)).show(ctx,|ui|{egui::ScrollArea::vertical().id_salt(self.page.title()).show(ui,|ui|{
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(ui_style::bg()).inner_margin(24)).show(ctx,|ui|{egui::ScrollArea::vertical().id_salt(self.page.title()).show(ui,|ui|{
         ui.set_width(ui.available_width());
         match self.page{
             Page::Contacts=>{ui.add_enabled_ui(!self.busy,|ui|self.contact_page(ui,ctx));return;},
@@ -378,4 +388,4 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
         self.qr_visible=open;
     }
 }}
-fn main()->eframe::Result {eframe::run_native("Перфоратор",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([990.0,690.0]).with_min_inner_size([680.0,480.0]).with_icon(egui::IconData{rgba:include_bytes!(concat!(env!("OUT_DIR"),"/icon.rgba")).to_vec(),width:256,height:256}),..Default::default()},Box::new(|cc|{ui_style::install(&cc.egui_ctx);#[cfg(target_os="windows")] {if let Ok(bytes)=std::fs::read(r"C:\Windows\Fonts\segoeui.ttf"){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("cyrillic".into(),Arc::new(egui::FontData::from_owned(bytes)));fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,"cyrillic".into());cc.egui_ctx.set_fonts(fonts);}}Ok(Box::new(App::default()))}))}
+fn main()->eframe::Result {eframe::run_native("Перфоратор",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([990.0,690.0]).with_min_inner_size([680.0,480.0]).with_icon(egui::IconData{rgba:include_bytes!(concat!(env!("OUT_DIR"),"/icon.rgba")).to_vec(),width:256,height:256}),..Default::default()},Box::new(|cc|{ui_style::install(&cc.egui_ctx,ui_style::load_theme());#[cfg(target_os="windows")] {if let Ok(bytes)=std::fs::read(r"C:\Windows\Fonts\segoeui.ttf"){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("cyrillic".into(),Arc::new(egui::FontData::from_owned(bytes)));fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,"cyrillic".into());cc.egui_ctx.set_fonts(fonts);}}Ok(Box::new(App::default()))}))}

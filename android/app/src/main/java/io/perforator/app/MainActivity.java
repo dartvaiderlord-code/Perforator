@@ -54,7 +54,7 @@ public class MainActivity extends Activity {
     private static native String nativeProgress();
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private final Handler handler=new Handler(Looper.getMainLooper());
-    private static final int BG=0xff121315,CARD=0xff1b1d20,RAISED=0xff23272b,BORDER=0xff35393e,ACCENT=0xffffae4d,TEXT=0xffebedf0,MUTED=0xff9fa8b2;
+    private int BG=0xff121315,CARD=0xff1b1d20,RAISED=0xff23272b,BORDER=0xff35393e,TEXT=0xffebedf0,MUTED=0xff9fa8b2; private static final int ACCENT=0xffffae4d; private boolean lightTheme=false; private Button lightButton,darkButton;
     private LinearLayout root,advanced,screen,nav,setupPanel,transferCard; private TextView transferTitle,transferFile,transferNick,transferPercent,transferAmount,statSpeed,statEta,statIntegrity; private Button pauseButton,detailsButton; private boolean paused=false,remotePaused=false,pausePending=false,finishedCard=false,verifiedCard=false,hasProgress=false,canPause=false; private final Button[] modeButtons=new Button[3]; private final LinearLayout[] pages=new LinearLayout[4]; private final TextView[] navLabels=new TextView[4]; private final NavGlyph[] navIcons=new NavGlyph[4]; private ScrollView pageScroll; private TextView pageTitle,modePill; private int page=0; private EditText port,manual,stun,peer,scheduled; private CheckBox ipv6,openRouter,predict; private RadioGroup roles; private Spinner speedMode,speedUnit; private EditText speedLimit; private Button contactsButton; private String activeContact="",contactNick="",avatarContact="";
     private TextView status,fileLabel,progressLabel; private ProgressBar progressBar; private Button create,save,copy,load,pick,start,cancel,export,showQr,saveQr,scanQr,loadQr;
     private String own=""; private Uri selected; private String selectedName=""; private File received;  private boolean busy=false,transferring=false; private int role=0;
@@ -68,12 +68,12 @@ public class MainActivity extends Activity {
         android.graphics.drawable.GradientDrawable d=new android.graphics.drawable.GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));if(stroke!=0)d.setStroke(dp(1),stroke);return d;
     }
     private void styleButton(Button b,boolean primary){
-        b.setAllCaps(false);b.setTextColor(primary?0xff171311:TEXT);b.setTextSize(14);b.setMinHeight(dp(44));b.setMinimumHeight(dp(44));
+        b.setTag(primary?"primary":"secondary");b.setAllCaps(false);b.setTextColor(primary?0xff171311:TEXT);b.setTextSize(14);b.setMinHeight(dp(44));b.setMinimumHeight(dp(44));
         b.setPadding(dp(12),dp(8),dp(12),dp(8));b.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33ffffff),shape(primary?ACCENT:RAISED,10,primary?0:BORDER),null));
     }
     private LinearLayout column(){LinearLayout v=new LinearLayout(this);v.setOrientation(LinearLayout.VERTICAL);return v;}
     private LinearLayout pageCard(LinearLayout parent){
-        LinearLayout card=column();card.setBackground(shape(CARD,12,BORDER));card.setPadding(dp(14),dp(12),dp(14),dp(12));
+        LinearLayout card=column();card.setTag("card");card.setBackground(shape(CARD,12,BORDER));card.setPadding(dp(14),dp(12),dp(14),dp(12));
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,0,0,dp(12));parent.addView(card,lp);return card;
     }
     private void navigate(int next){
@@ -97,12 +97,12 @@ public class MainActivity extends Activity {
         }
     }
     @Override public void onCreate(Bundle b){
-        super.onCreate(b);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
-        screen=column();screen.setBackgroundColor(BG);setContentView(screen);
+        lightTheme=getSharedPreferences("ui",MODE_PRIVATE).getBoolean("light",false);setTheme(lightTheme?R.style.PerforatorLightTheme:R.style.PerforatorTheme);setPalette();super.onCreate(b);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
+        screen=column();screen.setTag("screen");screen.setBackgroundColor(BG);setContentView(screen);
         LinearLayout header=new LinearLayout(this);header.setGravity(android.view.Gravity.CENTER_VERTICAL);header.setPadding(dp(16),dp(12),dp(16),dp(10));
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.perforator);header.addView(icon,new LinearLayout.LayoutParams(dp(34),dp(34)));
         TextView brand=new TextView(this);brand.setText("Перфоратор");brand.setTextColor(TEXT);brand.setTextSize(18);brand.setTypeface(null,android.graphics.Typeface.BOLD);brand.setPadding(dp(8),0,0,0);header.addView(brand,new LinearLayout.LayoutParams(0,-2,1f));
-        modePill=new TextView(this);modePill.setText("Стабильный");modePill.setTextColor(MUTED);modePill.setTextSize(12);modePill.setBackground(shape(RAISED,16,BORDER));modePill.setPadding(dp(10),dp(6),dp(10),dp(6));header.addView(modePill);screen.addView(header);
+        modePill=new TextView(this);modePill.setText("Стабильный");modePill.setTextColor(MUTED);modePill.setTextSize(12);modePill.setTag("pill");modePill.setBackground(shape(RAISED,16,BORDER));modePill.setPadding(dp(10),dp(6),dp(10),dp(6));header.addView(modePill);screen.addView(header);
         pageTitle=new TextView(this);pageTitle.setText("Передача");pageTitle.setTextColor(TEXT);pageTitle.setTextSize(25);pageTitle.setTypeface(null,android.graphics.Typeface.BOLD);pageTitle.setPadding(dp(16),dp(8),dp(16),dp(10));screen.addView(pageTitle);
         pageScroll=new ScrollView(this);pageScroll.setFillViewport(true);LinearLayout holder=column();holder.setPadding(dp(16),dp(6),dp(16),dp(12));pageScroll.addView(holder);screen.addView(pageScroll,new LinearLayout.LayoutParams(-1,0,1f));
         for(int i=0;i<4;i++){pages[i]=column();holder.addView(pages[i],new LinearLayout.LayoutParams(-1,-2));pages[i].setVisibility(i==0?View.VISIBLE:View.GONE);}
@@ -113,7 +113,8 @@ public class MainActivity extends Activity {
         speedMode=new Spinner(this);speedMode.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Стабильный","Автоматический","Максимальная скорость"}));root.addView(speedMode);speedMode.setVisibility(View.GONE);for(int i=0;i<3;i++){final int idx=i;modeButtons[i]=button(new String[]{"Стабильный","Автоматический","Максимальная скорость"}[i],()->{speedMode.setSelection(idx);updateModes();});}speedMode.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(android.widget.AdapterView<?> p,View v,int i,long id){modePill.setText(new String[]{"Стабильный","Автоматический","Максимальная скорость"}[i]);updateModes();}public void onNothingSelected(android.widget.AdapterView<?> p){}});
         label("Ограничение скорости");speedLimit=edit("0","",false);speedLimit.setInputType(android.text.InputType.TYPE_CLASS_NUMBER|android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
         speedUnit=new Spinner(this);speedUnit.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Мбит/с","МБ/с"}));root.addView(speedUnit);
-        root=pageCard(pages[3]);button("Расширенные настройки сети",()->advanced.setVisibility(advanced.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));LinearLayout main=root;advanced=new LinearLayout(this);advanced.setOrientation(LinearLayout.VERTICAL);main.addView(advanced);root=advanced;advanced.setVisibility(View.GONE);
+        root=pageCard(pages[3]);label("Оформление");LinearLayout themes=new LinearLayout(this);root.addView(themes);lightButton=new Button(this);lightButton.setText("Светлая");styleButton(lightButton,false);lightButton.setOnClickListener(v->changeTheme(true));themes.addView(lightButton,new LinearLayout.LayoutParams(0,-2,1f));darkButton=new Button(this);darkButton.setText("Тёмная");styleButton(darkButton,false);darkButton.setOnClickListener(v->changeTheme(false));themes.addView(darkButton,new LinearLayout.LayoutParams(0,-2,1f));updateThemeButtons();
+        button("Расширенные настройки сети",()->advanced.setVisibility(advanced.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));LinearLayout main=root;advanced=new LinearLayout(this);advanced.setOrientation(LinearLayout.VERTICAL);main.addView(advanced);root=advanced;advanced.setVisibility(View.GONE);
         ipv6=new CheckBox(this);ipv6.setText("Только IPv6 (иначе IPv4 + IPv6 автоматически)");root.addView(ipv6);openRouter=new CheckBox(this);openRouter.setText("Разрешить открытие UDP-порта на роутере (PCP / NAT-PMP / UPnP)");root.addView(openRouter);
         label("UDP-порт");port=edit("Порт","0",false);port.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         label("Дополнительные IP:порт");manual=edit("[IPv6]:порт или IPv4:порт","",false);
@@ -141,13 +142,13 @@ public class MainActivity extends Activity {
         cancel=button("Отмена",this::cancelCard);
         detailsButton=button("Подробнее",()->new android.app.AlertDialog.Builder(this).setTitle("Подробнее").setMessage(progressLabel.getText()+"\n\n"+nativeLog()).setPositiveButton("Закрыть",null).show());
         root=content;
-        LinearLayout footer=column();footer.setBackgroundColor(CARD);footer.setPadding(dp(16),dp(4),dp(16),dp(4));screen.addView(footer);root=footer;
+        LinearLayout footer=column();footer.setTag("flat-card");footer.setBackgroundColor(CARD);footer.setPadding(dp(16),dp(4),dp(16),dp(4));screen.addView(footer);root=footer;
         status=label("Готово");status.setMaxLines(2);status.setTextColor(MUTED);root=content;
-        nav=new LinearLayout(this);nav.setBackgroundColor(CARD);nav.setPadding(dp(4),dp(6),dp(4),dp(6));
+        nav=new LinearLayout(this);nav.setTag("flat-card");nav.setBackgroundColor(CARD);nav.setPadding(dp(4),dp(6),dp(4),dp(6));
         for(int i=0;i<4;i++){final int index=i;LinearLayout item=column();item.setGravity(android.view.Gravity.CENTER);NavGlyph glyph=new NavGlyph(i);navIcons[i]=glyph;item.addView(glyph,new LinearLayout.LayoutParams(dp(26),dp(26)));TextView text=new TextView(this);navLabels[i]=text;text.setText(PAGE_NAMES[i]);text.setTextSize(11);text.setGravity(android.view.Gravity.CENTER);text.setTextColor(i==0?ACCENT:MUTED);item.addView(text,new LinearLayout.LayoutParams(-1,-2));item.setMinimumHeight(dp(54));item.setContentDescription(PAGE_NAMES[i]);item.setOnClickListener(v->navigate(index));nav.addView(item,new LinearLayout.LayoutParams(0,-2,1f));}screen.addView(nav);
         refresh();worker.execute(this::cleanLegacyCache);handler.post(new Runnable(){public void run(){if(transferring){String v=nativeStatus();if(v!=null&&!v.isEmpty()){status.setText(v);if(v.equals("Передача приостановлена"))pausePending=false;if(v.equals("Пауза у абонента"))remotePaused=true;if(v.startsWith("Прямой защищённый канал")||v.startsWith("Возобновление передачи"))remotePaused=false;}updateProgress();updateCard();}handler.postDelayed(this,transferring?500:1000);}});
     }
-    private void refresh(){boolean ready=!busy;updateCard();updateModes();if(busy&&(page==1||page==2)){page=0;pageTitle.setText(PAGE_NAMES[0]);for(int i=0;i<4;i++){pages[i].setVisibility(i==0?View.VISIBLE:View.GONE);if(navLabels[i]!=null){navLabels[i].setTextColor(i==0?ACCENT:MUTED);navIcons[i].invalidate();}}}for(int i=0;i<roles.getChildCount();i++)roles.getChildAt(i).setEnabled(ready);ipv6.setEnabled(ready&&own.isEmpty());openRouter.setEnabled(ready&&own.isEmpty());predict.setEnabled(ready&&own.isEmpty());speedMode.setEnabled(ready);for(Button b:modeButtons)if(b!=null)b.setEnabled(ready);speedUnit.setEnabled(ready);speedLimit.setEnabled(ready);contactsButton.setEnabled(ready);scheduled.setEnabled(ready);port.setEnabled(ready&&own.isEmpty());manual.setEnabled(ready&&own.isEmpty());stun.setEnabled(ready&&own.isEmpty());create.setEnabled(ready);showQr.setEnabled(ready&&!own.isEmpty());saveQr.setEnabled(ready&&!own.isEmpty());scanQr.setEnabled(ready);loadQr.setEnabled(ready);save.setEnabled(ready&&!own.isEmpty());copy.setEnabled(ready&&!own.isEmpty());load.setEnabled(ready);peer.setEnabled(ready);pick.setVisibility(role==0?View.VISIBLE:View.GONE);pick.setEnabled(ready);start.setEnabled(ready&&!own.isEmpty()&&(role==1||selected!=null));export.setVisibility(received==null?View.GONE:View.VISIBLE);export.setEnabled(ready&&received!=null);if(busy||!own.isEmpty())getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}
+    private void refresh(){boolean ready=!busy;updateCard();updateModes();if(lightButton!=null)lightButton.setEnabled(ready);if(darkButton!=null)darkButton.setEnabled(ready);if(busy&&(page==1||page==2)){page=0;pageTitle.setText(PAGE_NAMES[0]);for(int i=0;i<4;i++){pages[i].setVisibility(i==0?View.VISIBLE:View.GONE);if(navLabels[i]!=null){navLabels[i].setTextColor(i==0?ACCENT:MUTED);navIcons[i].invalidate();}}}for(int i=0;i<roles.getChildCount();i++)roles.getChildAt(i).setEnabled(ready);ipv6.setEnabled(ready&&own.isEmpty());openRouter.setEnabled(ready&&own.isEmpty());predict.setEnabled(ready&&own.isEmpty());speedMode.setEnabled(ready);for(Button b:modeButtons)if(b!=null)b.setEnabled(ready);speedUnit.setEnabled(ready);speedLimit.setEnabled(ready);contactsButton.setEnabled(ready);scheduled.setEnabled(ready);port.setEnabled(ready&&own.isEmpty());manual.setEnabled(ready&&own.isEmpty());stun.setEnabled(ready&&own.isEmpty());create.setEnabled(ready);showQr.setEnabled(ready&&!own.isEmpty());saveQr.setEnabled(ready&&!own.isEmpty());scanQr.setEnabled(ready);loadQr.setEnabled(ready);save.setEnabled(ready&&!own.isEmpty());copy.setEnabled(ready&&!own.isEmpty());load.setEnabled(ready);peer.setEnabled(ready);pick.setVisibility(role==0?View.VISIBLE:View.GONE);pick.setEnabled(ready);start.setEnabled(ready&&!own.isEmpty()&&(role==1||selected!=null));export.setVisibility(received==null?View.GONE:View.VISIBLE);export.setEnabled(ready&&received!=null);if(busy||!own.isEmpty())getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}
     private void prepare(){if(!validSpeed())return;int p;try{p=Integer.parseInt(port.getText().toString());if(p<0||p>65535)throw new NumberFormatException();}catch(Exception e){status.setText("Неверный порт");return;}final int rr=role,v6=ipv6.isChecked()?1:0,router=openRouter.isChecked()?1:0,guess=predict.isChecked()?1:0,mode=speedMode.getSelectedItemPosition(),unit=speedUnit.getSelectedItemPosition();final String limit=speedLimit.getText().toString();String m=manual.getText().toString(),st=stun.getText().toString();own="";activeContact="";contactNick="";hideProgress();busy=true;refresh();status.setText("Создание приглашения…");worker.execute(()->{String v=nativeCreate(rr,v6,p,m,st,router,guess,mode,limit,unit);runOnUiThread(()->{busy=false;if(v==null||v.startsWith("ERROR:"))status.setText(v==null?"Ошибка JNI":v);else{own=v;status.setText("Приглашение готово. Не закрывайте приложение.\n"+nativeStatus());}refresh();});});}
     private void transfer(){if(!validSpeed())return;String when=scheduled.getText().toString();String validation=nativeValidateTime(when);if(validation==null||!validation.isEmpty()){status.setText(validation==null?"Ошибка времени":validation);return;}String p=peer.getText().toString();if(p.trim().isEmpty()){status.setText("Откройте приглашение второго устройства");return;}int rr=role;final int mode=speedMode.getSelectedItemPosition(),unit=speedUnit.getSelectedItemPosition();final String limit=speedLimit.getText().toString();final Uri sourceUri=selected;final String sourceName=selectedName;File dest=receivedDir();if(rr==1&&!dest.isDirectory()&&!dest.mkdirs()){status.setText("Не удалось создать папку");return;}own="";hideProgress();paused=false;remotePaused=false;pausePending=false;finishedCard=false;verifiedCard=false;hasProgress=false;canPause=false;transferNick.setText(contactNick.isEmpty()?"Абонент":contactNick);transferFile.setText(sourceName.isEmpty()?"Получение файла":sourceName);busy=true;transferring=true;nativeArmCancel();refresh();status.setText("Подключение…");worker.execute(()->{
         String result;
@@ -295,10 +296,39 @@ public class MainActivity extends Activity {
         });});
     }
     private TextView stat(LinearLayout row,String caption){
-        LinearLayout tile=column();tile.setBackground(shape(RAISED,8,0));tile.setPadding(dp(8),dp(9),dp(8),dp(9));
+        LinearLayout tile=column();tile.setTag("tile");tile.setBackground(shape(RAISED,8,0));tile.setPadding(dp(8),dp(9),dp(8),dp(9));
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1f);lp.setMargins(dp(3),0,dp(3),0);row.addView(tile,lp);
         TextView value=new TextView(this);value.setTextColor(TEXT);value.setTextSize(16);value.setTypeface(null,android.graphics.Typeface.BOLD);value.setText("—");tile.addView(value);
         TextView text=new TextView(this);text.setTextColor(MUTED);text.setTextSize(11);text.setText(caption);tile.addView(text);return value;
+    }
+    private void setPalette(){
+        BG=lightTheme?0xfff3f4f6:0xff121315;CARD=lightTheme?0xffffffff:0xff1b1d20;RAISED=lightTheme?0xffe9ecf0:0xff23272b;
+        BORDER=lightTheme?0xffd2d6dc:0xff35393e;TEXT=lightTheme?0xff1b1e23:0xffebedf0;MUTED=lightTheme?0xff525b66:0xff9fa8b2;
+    }
+    private void updateThemeButtons(){
+        if(lightButton==null||darkButton==null)return;lightButton.setBackground(shape(RAISED,8,lightTheme?ACCENT:BORDER));darkButton.setBackground(shape(RAISED,8,!lightTheme?ACCENT:BORDER));
+    }
+    private void changeTheme(boolean value){
+        if(busy||value==lightTheme)return;
+        int oldMuted=MUTED;lightTheme=value;setPalette();setTheme(value?R.style.PerforatorLightTheme:R.style.PerforatorTheme);
+        getSharedPreferences("ui",MODE_PRIVATE).edit().putBoolean("light",value).apply();
+        getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
+        getWindow().getDecorView().setSystemUiVisibility(value?View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0);
+        recolor(screen,oldMuted);updateModes();updateThemeButtons();
+        for(int i=0;i<4;i++){navLabels[i].setTextColor(i==page?ACCENT:MUTED);navIcons[i].invalidate();}
+    }
+    private void recolor(View v,int oldMuted){
+        Object tag=v.getTag();
+        if("screen".equals(tag))v.setBackgroundColor(BG);
+        else if("flat-card".equals(tag))v.setBackgroundColor(CARD);
+        else if("card".equals(tag))v.setBackground(shape(CARD,12,BORDER));
+        else if("tile".equals(tag))v.setBackground(shape(RAISED,8,0));
+        else if("pill".equals(tag))v.setBackground(shape(RAISED,16,BORDER));
+        if(v instanceof EditText){EditText e=(EditText)v;e.setTextColor(TEXT);e.setHintTextColor(MUTED);e.setBackground(shape(BG,8,BORDER));e.setPadding(dp(12),dp(10),dp(12),dp(10));}
+        else if(v instanceof CompoundButton){CompoundButton b=(CompoundButton)v;b.setTextColor(TEXT);b.setButtonTintList(new android.content.res.ColorStateList(new int[][]{new int[]{android.R.attr.state_checked},new int[]{}},new int[]{ACCENT,MUTED}));}
+        else if(v instanceof Button){styleButton((Button)v,"primary".equals(tag));}
+        else if(v instanceof TextView){TextView t=(TextView)v;t.setTextColor(t.getCurrentTextColor()==oldMuted?MUTED:TEXT);}
+        if(v instanceof android.view.ViewGroup){android.view.ViewGroup g=(android.view.ViewGroup)v;for(int i=0;i<g.getChildCount();i++)recolor(g.getChildAt(i),oldMuted);}
     }
     private void updateModes(){
         if(speedMode==null)return;for(int i=0;i<3;i++){Button b=modeButtons[i];if(b==null)continue;boolean selectedMode=i==speedMode.getSelectedItemPosition();b.setBackground(shape(CARD,10,selectedMode?ACCENT:BORDER));b.setTextColor(TEXT);b.setGravity(android.view.Gravity.CENTER_VERTICAL|android.view.Gravity.START);}

@@ -196,8 +196,9 @@ impl Session {
         let mut last_error=anyhow!("Не удалось установить соединение");
         let mut failures=0u32;
         // Retain UDP endpoint, certificate, tokens and router lease over retries.
-        let mut attempt=0u32;let mut peer_paused=false;
+        let mut attempt=0u32;let mut peer_paused=false;let mut peer_pause_deadline:Option<Instant>=None;
         while attempt<=12||peer_paused {
+            if peer_pause_deadline.is_some_and(|deadline|Instant::now()>=deadline){bail!("Абонент не возобновил передачу за 30 минут; проверенные блоки сохранены");}
             if pause.load(Ordering::Acquire){
                 report("Передача приостановлена".into());
                 while pause.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(150)).await;}
@@ -221,7 +222,7 @@ impl Session {
                 Ok(v)=>v,
                 Err(e)=>{if !peer_paused{report(format!("Подключение: {e:#}"));}last_error=e;continue;}
             };
-            if peer_paused{attempt=1;}peer_paused=false;
+            if peer_paused{attempt=1;}peer_paused=false;peer_pause_deadline=None;
             let remote=normalize_addr(conn.remote_address());
             if valid_addr(remote)&&self.mode.supports(remote){
                 peers.retain(|a|*a!=remote);peers.insert(0,remote);peers.truncate(16);
@@ -255,7 +256,7 @@ impl Session {
                 continue;
             };
             if result.is_err()&&matches!(conn.close_reason(),Some(quinn::ConnectionError::ApplicationClosed(ref close)) if close.error_code.into_inner()==u64::from(PAUSE_CODE)){
-                peer_paused=true;attempt=0;
+                peer_paused=true;attempt=0;peer_pause_deadline=Some(Instant::now()+Duration::from_secs(1800));
                 report("Пауза у абонента".into());
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;

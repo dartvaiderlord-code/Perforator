@@ -85,7 +85,7 @@ fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(
     if CANCEL.lock().unwrap().is_none(){*SESSION.lock().unwrap()=None;}
 }
 
-#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeArmCancel(_:JNIEnv,_:JClass){CANCEL_REQUESTED.store(false,Ordering::Release);}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeArmCancel(_:JNIEnv,_:JClass){if CANCEL.lock().unwrap().is_none(){CANCEL_REQUESTED.store(false,Ordering::Release);PROGRESS.lock().unwrap().clear();FILE_NAME.lock().unwrap().clear();*STATUS.lock().unwrap()="Подключение…".into();}}
 
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativePause(_:JNIEnv,_:JClass,value:jint){if let Some(p)=PAUSE.lock().unwrap().as_ref(){p.store(value!=0,Ordering::Release);}}
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeFileName(mut env:JNIEnv,_:JClass)->jstring{let s=FILE_NAME.lock().unwrap().clone();output(&mut env,Ok(s))}
