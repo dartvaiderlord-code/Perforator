@@ -58,6 +58,7 @@ async fn read_exact(rx:&mut quinn::RecvStream,mut data:&mut[u8])->Result<()>{
 }
 pub(crate) async fn send(source:&Source,tx:&mut quinn::SendStream,rx:&mut quinn::RecvStream,conn:&quinn::Connection,speed:SpeedSettings,failures:u32,report:&Reporter)->Result<Option<f64>>{
     let h=&source.manifest;
+    report(format!("PF_FILE:{}",safe_name(&h.name)));
     #[cfg(target_os="android")]
     let mut f=if let Some(file)=source.descriptor.as_ref(){
         tokio::fs::File::from_std(disk(file.try_clone(),"Дублирование дескриптора")?)
@@ -200,6 +201,7 @@ pub(crate) async fn receive(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::R
     }
     if !dir.is_dir(){return Err(fatal("Папка назначения не существует"));}
     let target=dir.join(safe_name(&h.name));
+    report(format!("PF_FILE:{}",safe_name(&h.name)));
     let id=blake3::Hash::from_bytes(h.hash).to_hex().to_string();
     let part=dir.join(format!(".perforator-{id}.part"));
     let lock_path=dir.join(format!(".perforator-{id}.lock"));
@@ -218,6 +220,7 @@ pub(crate) async fn receive(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::R
         finish_verified(tx,h.size,h.size,Instant::now(),report).await?;
         return Ok(target);
     }
+    let _=storage::remember_name(dir,&id,&safe_name(&h.name));
     let mut f=open_partial(&part).await?;f.set_max_buf_size(BLOCK);
     report("Проверяем ранее сохранённые блоки…".into());
     let offset=recover_prefix(&mut f,&h,&hashes,report).await?;

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket, ToSocketAddrs}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 mod traversal;
 pub mod progress;
+pub mod storage;
 mod pacing;
 pub mod contacts;
 pub use pacing::{SpeedMode,SpeedSettings};
@@ -24,6 +25,7 @@ const BUF: usize = 512 * 1024;
 // Bulk transfer timeout measures absence of progress, not time to finish a block.
 const DATA_STALL: Duration = Duration::from_secs(90);
 const CONNECTION_IDLE: Duration = Duration::from_secs(120);
+const PAUSE_CODE:u32=0x5046;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
 pub enum Role { Send, Receive }
@@ -117,7 +119,10 @@ impl Session {
     pub fn run(self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter)->Result<PathBuf>{
         self.run_scheduled(peer_json,path,cancel,report,"")
     }
-    pub fn run_scheduled(mut self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter, scheduled:&str)->Result<PathBuf>{
+    pub fn run_scheduled(self, peer_json:&str, path:&Path, cancel:Arc<AtomicBool>, report:&Reporter, scheduled:&str)->Result<PathBuf>{
+        self.run_controlled(peer_json,path,cancel,Arc::new(AtomicBool::new(false)),report,scheduled)
+    }
+    pub fn run_controlled(mut self,peer_json:&str,path:&Path,cancel:Arc<AtomicBool>,pause:Arc<AtomicBool>,report:&Reporter,scheduled:&str)->Result<PathBuf>{
         let start=scheduled_time(scheduled)?;
         let peer=parse_invite(peer_json)?;
         ensure!(peer.role!=self.invite.role,"Один участник должен отправлять, другой получать");
@@ -140,11 +145,11 @@ impl Session {
         drop(self.lease.take());
         let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         rt.block_on(async {
-            let work=self.transfer(peer,peers,path,report);
+            let work=self.transfer(peer,peers,path,report,pause);
             tokio::select! { result=work=>result, _=async { while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(100)).await; } }=>Err(anyhow!("Отменено")) }
         })
     }
-    async fn transfer(self, peer:Invite, mut peers:Vec<SocketAddr>, path:&Path, report:&Reporter)->Result<PathBuf>{
+    async fn transfer(self, peer:Invite, mut peers:Vec<SocketAddr>, path:&Path, report:&Reporter,pause:Arc<AtomicBool>)->Result<PathBuf>{
         let role=self.invite.role;
         let source=if role==Role::Send{
             #[cfg(target_os="android")]
@@ -191,10 +196,16 @@ impl Session {
         let mut last_error=anyhow!("Не удалось установить соединение");
         let mut failures=0u32;
         // Retain UDP endpoint, certificate, tokens and router lease over retries.
-        for attempt in 0..=12u32 {
+        let mut attempt=0u32;let mut peer_paused=false;
+        while attempt<=12||peer_paused {
+            if pause.load(Ordering::Acquire){
+                report("Передача приостановлена".into());
+                while pause.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(150)).await;}
+                report("Возобновление передачи…".into());attempt=0;
+            }
             if attempt>0{
                 let wait=(1u64<<attempt.min(3)).min(8);
-                report(format!("Переподключение {attempt}/12 через {wait} с. Проверенные блоки сохранены."));
+                if !peer_paused{report(format!("Переподключение {attempt}/12 через {wait} с. Проверенные блоки сохранены."));}
                 tokio::time::sleep(Duration::from_secs(wait)).await;
             }
             let speed=self.speed.for_attempt(failures);
@@ -202,24 +213,53 @@ impl Session {
                 let mut cfg=quinn::ClientConfig::with_root_certificates(roots.clone())?;
                 cfg.transport_config(Arc::new(transport(speed.mode==SpeedMode::Fast)?));
                 endpoint.set_default_client_config(cfg);
-                report(format!("Режим отправки: {} · {}{}",speed.mode.label(),if speed.mode==SpeedMode::Fast{"BBR"}else{"CUBIC"},if speed.limit_mbps>0.0{format!(" · лимит {:.2} Мбит/с",speed.limit_mbps)}else{String::new()}));
+                if !peer_paused{report(format!("Режим отправки: {} · {}{}",speed.mode.label(),if speed.mode==SpeedMode::Fast{"BBR"}else{"CUBIC"},if speed.limit_mbps>0.0{format!(" · лимит {:.2} Мбит/с",speed.limit_mbps)}else{String::new()}));}
             }
-            report("Установка защищённого QUIC-канала (до 30 секунд)…".into());
+            if !peer_paused{report("Установка защищённого QUIC-канала (до 30 секунд)…".into());}
+            attempt=attempt.saturating_add(1);
             let (conn,mut tx,mut rx)=match connect_attempt(&endpoint,role,&self.invite,&peer,&peers).await{
                 Ok(v)=>v,
-                Err(e)=>{report(format!("Подключение: {e:#}"));last_error=e;continue;}
+                Err(e)=>{if !peer_paused{report(format!("Подключение: {e:#}"));}last_error=e;continue;}
             };
+            peer_paused=false;attempt=attempt.min(13);
             let remote=normalize_addr(conn.remote_address());
             if valid_addr(remote)&&self.mode.supports(remote){
                 peers.retain(|a|*a!=remote);peers.insert(0,remote);peers.truncate(16);
                 *targets.lock().unwrap()=peers.clone();
             }
             report(format!("Прямой защищённый канал: {remote}"));
-            let result=if let Some(source)=source.as_ref(){
-                resume::send(source,&mut tx,&mut rx,&conn,speed,failures,report).await.map(|sample|(path.to_path_buf(),sample))
-            }else{
-                resume::receive(path,&mut tx,&mut rx,&conn,&mut interrupt,report).await.map(|p|(p,None))
+            let result={
+                let work=async{
+                    if let Some(source)=source.as_ref(){
+                        resume::send(source,&mut tx,&mut rx,&conn,speed,failures,report).await.map(|sample|(path.to_path_buf(),sample))
+                    }else{
+                        resume::receive(path,&mut tx,&mut rx,&conn,&mut interrupt,report).await.map(|p|(p,None))
+                    }
+                };
+                tokio::pin!(work);
+                tokio::select!{
+                    biased;
+                    result=&mut work=>Some(result),
+                    _=async{while !pause.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(100)).await;}}=>None,
+                }
             };
+            let Some(result)=result else{
+                conn.close(PAUSE_CODE.into(),b"pause");
+                // Let the authenticated close reach the peer before waiting.
+                // Partial data is re-read and validated on the next connection.
+                attempt=0;
+                report("Передача приостановлена".into());
+                while pause.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(150)).await;}
+                report("Возобновление передачи…".into());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            if result.is_err()&&matches!(conn.close_reason(),Some(quinn::ConnectionError::ApplicationClosed(ref close)) if close.error_code.into_inner()==u64::from(PAUSE_CODE)){
+                peer_paused=true;attempt=0;
+                report("Пауза у абонента".into());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
             let stats=conn.stats().path;
             report(format!("QUIC: RTT {:.1} мс, потеряно пакетов {}/{}, окно перегрузки {}",stats.rtt.as_secs_f64()*1000.0,stats.lost_packets,stats.sent_packets,progress::format_bytes(stats.cwnd)));
             match result{
@@ -350,4 +390,28 @@ mod tests {
     #[test] fn local_transfer_bbr(){local_transfer_mode(true,false);}
     #[test] fn local_transfer_reconnect(){local_transfer_mode(false,true);}
     fn local_transfer_mode(bbr:bool,interrupt:bool){let dir=tempfile::tempdir().unwrap();let src=dir.path().join("test.bin");let dest=dir.path().join("receive");std::fs::create_dir(&dest).unwrap();let bytes:Vec<u8>=(0..12*1024*1024+123).map(|i|(i%251) as u8).collect();std::fs::write(&src,&bytes).unwrap();let mut a=Session::create(Role::Send,false,0,"127.0.0.1:9","").unwrap();let mut b=Session::create(Role::Receive,false,0,"127.0.0.1:9","").unwrap();a.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),a.socket.local_addr().unwrap().port())];b.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),b.socket.local_addr().unwrap().port())];a.set_bbr(bbr);if interrupt{b.interrupt_after=Some(resume::BLOCK as u64);}let aj=a.configuration().unwrap();let bj=b.configuration().unwrap();let receiver=std::thread::spawn(move||b.run(&aj,&dest,Arc::new(AtomicBool::new(false)),&|_|{}));let events=Arc::new(std::sync::Mutex::new(Vec::<progress::Progress>::new()));let capture=events.clone();a.run(&bj,&src,Arc::new(AtomicBool::new(false)),&move|s|{if let Some(p)=progress::Progress::parse(&s){capture.lock().unwrap().push(p);}}).unwrap();let got=receiver.join().unwrap().unwrap();assert_eq!(std::fs::read(got).unwrap(),bytes);let events=events.lock().unwrap();if interrupt{assert!(events.iter().any(|p|p.text.contains("Докачка")&&p.done>=resume::BLOCK as u64));}assert!(events.iter().filter(|p|!p.verified).all(|p|p.fraction<1.0));assert!(events.last().unwrap().verified);assert_eq!(events.last().unwrap().done,bytes.len() as u64);}
+}
+
+#[cfg(test)]
+mod pause_tests{
+    use super::*;
+    #[test]fn pause_then_resume_preserves_integrity(){
+        let dir=tempfile::tempdir().unwrap();let source=dir.path().join("source.bin");let destination=dir.path().join("dst");std::fs::create_dir(&destination).unwrap();
+        let bytes:Vec<u8>=(0..20*1024*1024+19).map(|n|(n%251) as u8).collect();std::fs::write(&source,&bytes).unwrap();
+        let mut a=Session::create(Role::Send,false,0,"127.0.0.1:9","").unwrap();let mut b=Session::create(Role::Receive,false,0,"127.0.0.1:9","").unwrap();
+        a.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),a.socket.local_addr().unwrap().port())];
+        b.invite.candidates=vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(),b.socket.local_addr().unwrap().port())];
+        a.set_speed(SpeedSettings{mode:SpeedMode::Stable,limit_mbps:32.0}).unwrap();
+        let aj=a.configuration().unwrap();let bj=b.configuration().unwrap();
+        let pause=Arc::new(AtomicBool::new(false));let saw=Arc::new(AtomicBool::new(false));
+        let recv_pause=pause.clone();let signal=saw.clone();let cb_pause=pause.clone();let once=Arc::new(AtomicBool::new(false));
+        let receiver=std::thread::spawn(move||b.run_controlled(&aj,&destination,Arc::new(AtomicBool::new(false)),recv_pause,&move|s|{
+            if s=="Передача приостановлена"{signal.store(true,Ordering::Release);}
+            if let Some(p)=progress::Progress::parse(&s){if p.done>=resume::BLOCK as u64&&!p.verified&&!once.swap(true,Ordering::AcqRel){cb_pause.store(true,Ordering::Release);}}
+        },""));
+        let watch=saw.clone();
+        let release=std::thread::spawn(move||{for _ in 0..200{if watch.load(Ordering::Acquire){std::thread::sleep(Duration::from_secs(2));pause.store(false,Ordering::Release);return;}std::thread::sleep(Duration::from_millis(100));}pause.store(false,Ordering::Release);});
+        a.run(&bj,&source,Arc::new(AtomicBool::new(false)),&|_|{}).unwrap();release.join().unwrap();
+        assert!(saw.load(Ordering::Acquire));assert_eq!(std::fs::read(receiver.join().unwrap().unwrap()).unwrap(),bytes);
+    }
 }

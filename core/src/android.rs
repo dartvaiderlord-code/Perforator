@@ -4,10 +4,12 @@ use std::sync::Mutex;
 static SESSION:Mutex<Option<Session>>=Mutex::new(None);
 static CANCEL:Mutex<Option<Arc<AtomicBool>>>=Mutex::new(None);
 static CANCEL_REQUESTED:AtomicBool=AtomicBool::new(false);
+static PAUSE:Mutex<Option<Arc<AtomicBool>>>=Mutex::new(None);
+static FILE_NAME:Mutex<String>=Mutex::new(String::new());
 static STATUS:Mutex<String>=Mutex::new(String::new());
 static LOG:Mutex<Vec<String>>=Mutex::new(Vec::new());
 static PROGRESS:Mutex<String>=Mutex::new(String::new());
-fn record(s:String){if progress::Progress::is_event(&s){if let Some(v)=progress::Progress::parse(&s){*PROGRESS.lock().unwrap()=serde_json::to_string(&v).unwrap_or_default();}return;}if !s.starts_with("Передано:")&&!s.starts_with("Получено:")&&!s.starts_with("Адаптивный режим: лимит"){let mut log=LOG.lock().unwrap();if log.len()>=100{log.remove(0);}log.push(s.clone());}*STATUS.lock().unwrap()=s;}
+fn record(s:String){if let Some(name)=s.strip_prefix("PF_FILE:"){*FILE_NAME.lock().unwrap()=name.into();return;}if progress::Progress::is_event(&s){if let Some(v)=progress::Progress::parse(&s){*PROGRESS.lock().unwrap()=serde_json::to_string(&v).unwrap_or_default();}return;}if !s.starts_with("Передано:")&&!s.starts_with("Получено:")&&!s.starts_with("Адаптивный режим: лимит"){let mut log=LOG.lock().unwrap();if log.len()>=100{log.remove(0);}log.push(s.clone());}*STATUS.lock().unwrap()=s;}
 fn input(env:&mut JNIEnv,s:&JString)->Result<String>{Ok(env.get_string(s)?.into())}
 fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(e)=>format!("ERROR: {e:#}")};env.new_string(s).map(|x|x.into_raw()).unwrap_or(std::ptr::null_mut())}
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeCreate(mut env:JNIEnv,_:JClass,role:jint,ipv6:jint,port:jint,manual:JString,stun:JString,router:jint,predict:jint,mode:jint,limit:JString,megabytes:jint)->jstring{
@@ -23,7 +25,7 @@ fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(
         ensure!(file.metadata()?.is_file(),"Источник не является обычным файлом");
         session.android_source=Some(file);
     }
-    let cancel=Arc::new(AtomicBool::new(CANCEL_REQUESTED.load(Ordering::Acquire)));*slot=Some(cancel.clone());*PROGRESS.lock().unwrap()=String::new();*STATUS.lock().unwrap()="Подключение…".into();drop(slot);let result=session.run_scheduled(&p,Path::new(&path),cancel,&record,&when);*CANCEL.lock().unwrap()=None;if let Err(e)=&result{let mut raw=PROGRESS.lock().unwrap();if let Ok(mut p)=serde_json::from_str::<progress::Progress>(&raw){p.interrupted();*raw=serde_json::to_string(&p).unwrap_or_default();}drop(raw);record(format!("Ошибка: {e:#}"));}Ok(result?.to_string_lossy().into_owned())})();output(&mut env,r)
+    let cancel=Arc::new(AtomicBool::new(CANCEL_REQUESTED.load(Ordering::Acquire)));*slot=Some(cancel.clone());*PROGRESS.lock().unwrap()=String::new();*STATUS.lock().unwrap()="Подключение…".into();drop(slot);let pause=Arc::new(AtomicBool::new(false));*PAUSE.lock().unwrap()=Some(pause.clone());FILE_NAME.lock().unwrap().clear();let result=session.run_controlled(&p,Path::new(&path),cancel,pause,&record,&when);*PAUSE.lock().unwrap()=None;*CANCEL.lock().unwrap()=None;if let Err(e)=&result{let mut raw=PROGRESS.lock().unwrap();if let Ok(mut p)=serde_json::from_str::<progress::Progress>(&raw){p.interrupted();*raw=serde_json::to_string(&p).unwrap_or_default();}drop(raw);record(format!("Ошибка: {e:#}"));}Ok(result?.to_string_lossy().into_owned())})();output(&mut env,r)
 }
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeCancel(_:JNIEnv,_:JClass){CANCEL_REQUESTED.store(true,Ordering::Release);if let Some(c)=CANCEL.lock().unwrap().as_ref(){c.store(true,Ordering::Relaxed);}}
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeStatus(mut env:JNIEnv,_:JClass)->jstring{let s=STATUS.lock().unwrap().clone();output(&mut env,Ok(s))}
@@ -84,3 +86,8 @@ fn output(env:&mut JNIEnv,r:Result<String>)->jstring{let s=match r{Ok(v)=>v,Err(
 }
 
 #[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeArmCancel(_:JNIEnv,_:JClass){CANCEL_REQUESTED.store(false,Ordering::Release);}
+
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativePause(_:JNIEnv,_:JClass,value:jint){if let Some(p)=PAUSE.lock().unwrap().as_ref(){p.store(value!=0,Ordering::Release);}}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeFileName(mut env:JNIEnv,_:JClass)->jstring{let s=FILE_NAME.lock().unwrap().clone();output(&mut env,Ok(s))}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeStorage(mut env:JNIEnv,_:JClass,path:JString)->jstring{let r=input(&mut env,&path).and_then(|p|Ok(serde_json::to_string(&storage::list(Path::new(&p))?)?));output(&mut env,r)}
+#[no_mangle] pub extern "system" fn Java_io_perforator_app_MainActivity_nativeDeleteStored(mut env:JNIEnv,_:JClass,dir:JString,name:JString)->jstring{let r=(||{let d=input(&mut env,&dir)?;let n=input(&mut env,&name)?;storage::delete(Path::new(&d),&n)?;Ok(String::new())})();output(&mut env,r)}
