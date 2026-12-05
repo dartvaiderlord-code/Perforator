@@ -2,7 +2,7 @@ plugins { id 'com.android.application' }
 android {
     namespace 'io.perforator.app'
     compileSdk 35
-    defaultConfig { applicationId 'io.perforator.app'; minSdk 26; targetSdk 34; versionCode 13; versionName '1.0.0-alpha.1' }
+    defaultConfig { applicationId 'io.perforator.app'; minSdk 26; targetSdk 34; versionCode 14; versionName '1.0.0-alpha.2' }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
 

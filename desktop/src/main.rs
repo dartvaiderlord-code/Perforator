@@ -5,8 +5,8 @@ mod ui_style;
 use ui_style::{Page,mode_name,card,primary};
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
 enum Event { ContactPrepared(Result<(Session,String,String,View,SpeedSettings),String>), QrRead(Result<String,String>), Prepared(Result<(Session,String),String>), Status(String), Done(String) }
-struct App { page:Page, logo:Option<egui::TextureHandle>, storage_dir:Option<PathBuf>, network_open:bool, progress:Option<Progress>, transferring:bool, speed_mode:SpeedMode, limit:String, limit_mb:bool, book_path:Option<PathBuf>, book:Vec<View>, book_open:bool, nick:String, active_contact:Option<String>, avatars:std::collections::HashMap<String,egui::TextureHandle>, qr_texture:Option<egui::TextureHandle>, qr_visible:bool, role:Role, ipv6:bool, open_router:bool, predict:bool, scheduled:String, log:Vec<String>, port:String, manual:String, stun:String, own:String, peer:String, path:Option<PathBuf>, session:Option<Session>, status:String, busy:bool, cancel:Arc<AtomicBool>, tx:mpsc::Sender<Event>, rx:mpsc::Receiver<Event> }
-impl Default for App{fn default()->Self{let(tx,rx)=mpsc::channel();Self{page:Page::Transfer,logo:None,storage_dir:None,network_open:false,progress:None,transferring:false,speed_mode:SpeedMode::Stable,limit:String::new(),limit_mb:false,book_path:dirs::data_local_dir().map(|p|p.join("Perforator").join("contacts.json")),book:Vec::new(),book_open:false,nick:String::new(),active_contact:None,avatars:std::collections::HashMap::new(),qr_texture:None,qr_visible:false,role:Role::Send,ipv6:false,open_router:false,predict:false,scheduled:String::new(),log:Vec::new(),port:"0".into(),manual:String::new(),stun:String::new(),own:String::new(),peer:String::new(),path:None,session:None,status:"Готово".into(),busy:false,cancel:Arc::new(AtomicBool::new(false)),tx,rx}}}
+struct App { pause:Arc<AtomicBool>, remote_pause:bool, pause_pending:bool, file_name:String, details_open:bool, storage_entries:Vec<perforator_core::storage::Entry>, page:Page, logo:Option<egui::TextureHandle>, storage_dir:Option<PathBuf>, network_open:bool, progress:Option<Progress>, transferring:bool, speed_mode:SpeedMode, limit:String, limit_mb:bool, book_path:Option<PathBuf>, book:Vec<View>, book_open:bool, nick:String, active_contact:Option<String>, avatars:std::collections::HashMap<String,egui::TextureHandle>, qr_texture:Option<egui::TextureHandle>, qr_visible:bool, role:Role, ipv6:bool, open_router:bool, predict:bool, scheduled:String, log:Vec<String>, port:String, manual:String, stun:String, own:String, peer:String, path:Option<PathBuf>, session:Option<Session>, status:String, busy:bool, cancel:Arc<AtomicBool>, tx:mpsc::Sender<Event>, rx:mpsc::Receiver<Event> }
+impl Default for App{fn default()->Self{let(tx,rx)=mpsc::channel();Self{pause:Arc::new(AtomicBool::new(false)),remote_pause:false,pause_pending:false,file_name:String::new(),details_open:false,storage_entries:Vec::new(),page:Page::Transfer,logo:None,storage_dir:None,network_open:false,progress:None,transferring:false,speed_mode:SpeedMode::Stable,limit:String::new(),limit_mb:false,book_path:dirs::data_local_dir().map(|p|p.join("Perforator").join("contacts.json")),book:Vec::new(),book_open:false,nick:String::new(),active_contact:None,avatars:std::collections::HashMap::new(),qr_texture:None,qr_visible:false,role:Role::Send,ipv6:false,open_router:false,predict:false,scheduled:String::new(),log:Vec::new(),port:"0".into(),manual:String::new(),stun:String::new(),own:String::new(),peer:String::new(),path:None,session:None,status:"Готово".into(),busy:false,cancel:Arc::new(AtomicBool::new(false)),tx,rx}}}
 impl App{
     fn settings(&self)->anyhow::Result<SpeedSettings>{SpeedSettings::parse(self.speed_mode,&self.limit,self.limit_mb)}
     fn apply_settings(&mut self,s:SpeedSettings){self.speed_mode=s.mode;self.limit=if s.limit_mbps>0.0{s.limit_mbps.to_string()}else{String::new()};self.limit_mb=false;}
@@ -66,8 +66,8 @@ impl App{
                         ui.vertical(|ui|{
                             ui.strong(&c.nick);
                             if let Some(v)=c.last{ui.small(format!("Последняя скорость: {:.2} МБ/с",v.mb_per_sec));}else{ui.small("Нет передач");}
-                            
-                            ui.horizontal_wrapped(|ui|{
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                                 if ui.button("Передача").clicked(){action=Some(("open".into(),c.id.clone()));}
                                 ui.menu_button("…",|ui|{
                                     if c.best.is_some()&&ui.button("Лучшие параметры").clicked(){action=Some(("best".into(),c.id.clone()));ui.close_menu();}
@@ -75,7 +75,6 @@ impl App{
                                     if c.avatar.is_some()&&ui.button("Сбросить аватар").clicked(){action=Some(("reset".into(),c.id.clone()));ui.close_menu();}
                                     if ui.button("Удалить").clicked(){action=Some(("delete".into(),c.id.clone()));ui.close_menu();}
                                 });
-                            });
                         });
                     });ui.separator();
                 }
@@ -168,29 +167,102 @@ impl App{
         });
         self.network_open=open&&!close;
     }
+    fn refresh_storage(&mut self){
+        let dir=self.storage_dir.as_ref().or_else(||if self.role==Role::Receive{self.path.as_ref()}else{None});
+        self.storage_entries=dir.and_then(|p|perforator_core::storage::list(p).ok()).unwrap_or_default();
+    }
     fn storage_page(&mut self,ui:&mut egui::Ui){
+        ui.horizontal_wrapped(|ui|{
+            if ui.button("Выбрать папку").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){self.storage_dir=Some(p);self.refresh_storage();}}
+            if ui.button("Обновить").clicked(){self.refresh_storage();}
+        });
+        let Some(dir)=self.storage_dir.clone().or_else(||if self.role==Role::Receive{self.path.clone()}else{None})else{ui.label("Папка не выбрана");return;};
+        let mut action:Option<(String,String)>=None;
         card(ui,|ui|{
-            if ui.button("Выбрать папку").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){self.storage_dir=Some(p);}}
-            let dir=self.storage_dir.as_ref().or_else(||if self.role==Role::Receive{self.path.as_ref()}else{None});
-            if let Some(dir)=dir{
-                ui.label(dir.display().to_string());
-                match std::fs::read_dir(dir){
-                    Ok(entries)=>{
-                        let mut shown=0usize;
-                        for entry in entries.flatten().take(2000){
-                            let name=entry.file_name().to_string_lossy().into_owned();
-                            let partial=name.starts_with(".perforator-")&&name.ends_with(".part");
-                            if !partial&&!name.starts_with("PF_"){continue;}
-                            if let Ok(meta)=entry.metadata(){if meta.is_file(){
-                                shown+=1;ui.separator();ui.strong(name);
-                                ui.small(format!("{} · {}",format_bytes(meta.len()),if partial{"Незавершённый"}else{"Файл"}));
-                            }}
-                        }
-                        if shown==0{ui.label("Нет файлов Перфоратора");}
-                    },
-                    Err(e)=>{ui.label(format!("Не удалось открыть папку: {e}"));}
+            if self.storage_entries.is_empty(){ui.label("Нет файлов");}
+            for item in &self.storage_entries{
+                ui.horizontal(|ui|{
+                    ui.colored_label(ui_style::ACCENT,"▤");
+                    ui.vertical(|ui|{ui.strong(&item.title);ui.small(format!("{} · {}",format_bytes(item.bytes),if item.partial{"Незавершённый"}else{"Получен"}));});
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                        if ui.button("Удалить").clicked(){action=Some(("delete".into(),item.name.clone()));}
+                        if ui.button(if item.partial{"Продолжить"}else{"Открыть"}).clicked(){action=Some((if item.partial{"resume"}else{"open"}.into(),item.name.clone()));}
+                    });
+                });ui.separator();
+            }
+        });
+        if let Some((kind,name))=action{
+            match kind.as_str(){
+                "delete"=>if rfd::MessageDialog::new().set_title("Удалить файл?").set_description(&name).set_buttons(rfd::MessageButtons::YesNo).show()==rfd::MessageDialogResult::Yes{
+                    if let Err(e)=perforator_core::storage::delete(&dir,&name){self.status=format!("Ошибка: {e:#}");}self.refresh_storage();
+                },
+                "resume"=>{self.change_role(Role::Receive);self.path=Some(dir.clone());self.progress=None;self.page=Page::Transfer;self.status="Выберите контакт или обменяйтесь приглашениями для докачки".into();},
+                "open"=>{
+                    #[cfg(target_os="windows")]
+                    if let Err(e)=std::process::Command::new("explorer.exe").arg("/select,").arg(dir.join(&name)).spawn(){self.status=e.to_string();}
+                },
+                _=>{}
+            }
+        }
+    }
+    fn transfer_card(&mut self,ui:&mut egui::Ui){
+        let paused=self.pause.load(Ordering::Acquire);
+        let verified=self.progress.as_ref().is_some_and(|p|p.verified);
+        let title=if verified{"Передача завершена"}else if !self.transferring||paused||self.remote_pause{"Передача остановлена"}else{"Передача файла"};
+        ui.label(egui::RichText::new(title).size(26.0).strong());
+        ui.add_space(9.0);
+        card(ui,|ui|{
+            ui.horizontal(|ui|{
+                let avatar=self.active_contact.as_ref().and_then(|id|self.avatars.get(id)).or(self.logo.as_ref());
+                if let Some(t)=avatar{ui.image((t.id(),egui::vec2(48.0,48.0)));}
+                ui.vertical(|ui|{
+                    let nick=self.active_contact.as_ref().and_then(|id|self.book.iter().find(|c|&c.id==id)).map(|v|v.nick.as_str()).unwrap_or("Абонент");
+                    ui.strong(nick);
+                    ui.label(egui::RichText::new(format!("{} · {}",if self.role==Role::Send{"Отправка"}else{"Получение"},if self.file_name.is_empty(){"Файл"}else{&self.file_name})).color(ui_style::MUTED));
+                });
+            });
+            ui.add_space(12.0);
+            if let Some(p)=&self.progress{
+                ui.label(egui::RichText::new(format!("{:.1}%",p.fraction*100.0)).size(30.0).strong());
+                ui.small(format!("{} / {}",format_bytes(p.done),format_bytes(p.total)));
+                ui.add(egui::ProgressBar::new(p.fraction).fill(ui_style::ACCENT).desired_height(9.0));
+                let speed=if paused||self.remote_pause||!self.transferring&&!verified{0.0}else{p.mbps};
+                let eta=if !self.transferring||paused||self.remote_pause||speed<=0.0||p.done>=p.total{"—".to_owned()}else{
+                    let n=((p.total-p.done) as f64/(speed*1e6)).ceil() as u64;
+                    if n>=3600{format!("{} ч {:02} мин",n/3600,n%3600/60)}else{format!("{} мин {:02} с",n/60,n%60)}
+                };
+                ui.columns(3,|cols|{
+                    ui_style::stat(&mut cols[0],&format!("{speed:.2}"),"МБ/с сейчас");
+                    ui_style::stat(&mut cols[1],&eta,"Осталось");
+                    ui_style::stat(&mut cols[2],if verified{"Проверен"}else{"BLAKE3"},"Целостность");
+                });
+            }else{ui.spinner();ui.label("Подключение и подготовка файла");}
+            ui.label(egui::RichText::new(self.status.lines().next().unwrap_or("")).color(ui_style::MUTED));
+            ui.horizontal_wrapped(|ui|{
+                if self.transferring{
+                    let can_pause=self.progress.as_ref().is_some_and(|p|p.done<p.total)&&!self.remote_pause&&!self.pause_pending;
+                    if paused{
+                        if ui.add_enabled(!self.pause_pending,egui::Button::new("Продолжить").fill(ui_style::RAISED)).clicked(){self.pause.store(false,Ordering::Release);}
+                    }else if ui.add_enabled(can_pause,egui::Button::new("Пауза")).clicked(){self.pause_pending=true;self.pause.store(true,Ordering::Release);}
+                    if ui.button("Отмена").clicked(){self.cancel.store(true,Ordering::Release);}
+                }else{
+                    if !verified&&primary(ui,"Продолжить").clicked(){
+                        self.progress=None;
+                        if let Some(id)=self.active_contact.clone(){self.open_contact(id,false);}
+                        else{self.status="Обменяйтесь приглашениями для докачки".into();}
+                    }
+                    if ui.button(if verified{"Готово"}else{"Отмена"}).clicked(){self.progress=None;}
                 }
-            }else{ui.label("Папка не выбрана");}
+                if ui.button("Подробнее").clicked(){self.details_open=true;}
+            });
+        });
+    }
+    fn details_window(&mut self,ctx:&egui::Context){
+        if !self.details_open{return;}
+        egui::Window::new("Подробнее").open(&mut self.details_open).default_width(500.0).show(ctx,|ui|{
+            if let Some(p)=&self.progress{ui.label(&p.text);}
+            if ui.button("Копировать журнал").clicked(){ctx.copy_text(self.log.join("\n"));}
+            egui::ScrollArea::vertical().max_height(320.0).show(ui,|ui|{ui.label(self.log.join("\n"));});
         });
     }
     fn append_log(&mut self,s:&str){if s.starts_with("Передано:")||s.starts_with("Получено:")||s.starts_with("Адаптивный режим: лимит"){return;}if self.log.len()>=100{self.log.remove(0);}self.log.push(s.to_owned());}}
@@ -198,7 +270,7 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
     ctx.request_repaint_after(Duration::from_millis(if self.busy{350}else{1000}));while let Ok(ev)=self.rx.try_recv(){match ev{Event::ContactPrepared(r)=>{self.busy=false;match r{
         Ok((s,own,peer,v,speed))=>{self.apply_settings(speed);self.ipv6=v.network.ipv6;self.manual=v.network.manual.clone();self.stun=v.network.stun.clone();self.open_router=v.network.router;self.predict=v.network.predict;self.port=v.port.to_string();self.nick=v.nick.clone();self.active_contact=Some(v.id);self.own=own;self.peer=peer;self.status=format!("Контакт готов. На втором устройстве выберите противоположную роль.\n{}",s.diagnosis());self.session=Some(s);},
         Err(e)=>self.status=e
-    }},Event::QrRead(r)=>{self.busy=false;match r{Ok(v)=>{self.peer=v;self.status="QR прочитан. Приглашение импортировано.".into();},Err(e)=>self.status=e}},Event::Prepared(r)=>{self.busy=false;match r{Ok((s,c))=>{self.status=format!("Приглашение готово. Не закрывайте программу.\n{}",s.diagnosis());self.log.clear();self.append_log(&s.diagnosis());self.session=Some(s);self.own=c;},Err(e)=>self.status=e}},Event::Status(s)=>{if let Some(p)=Progress::parse(&s){self.progress=Some(p);}else{self.append_log(&s);self.status=s;}},Event::Done(s)=>{self.busy=false;self.transferring=false;if s.starts_with("Ошибка:"){if let Some(p)=self.progress.as_mut(){p.interrupted();}}self.append_log(&s);self.status=s;self.refresh_book();}}}
+    }},Event::QrRead(r)=>{self.busy=false;match r{Ok(v)=>{self.peer=v;self.status="QR прочитан. Приглашение импортировано.".into();},Err(e)=>self.status=e}},Event::Prepared(r)=>{self.busy=false;match r{Ok((s,c))=>{self.status=format!("Приглашение готово. Не закрывайте программу.\n{}",s.diagnosis());self.log.clear();self.append_log(&s.diagnosis());self.session=Some(s);self.own=c;},Err(e)=>self.status=e}},Event::Status(s)=>{if let Some(name)=s.strip_prefix("PF_FILE:"){self.file_name=name.trim_start_matches("PF_").into();}else if let Some(p)=Progress::parse(&s){self.progress=Some(p);}else{if s=="Передача приостановлена"{self.pause_pending=false;if let Some(p)=self.progress.as_mut(){p.interrupted();}}if s=="Пауза у абонента"{self.remote_pause=true;if let Some(p)=self.progress.as_mut(){p.interrupted();}}if s.starts_with("Прямой защищённый канал")||s.starts_with("Возобновление передачи"){self.remote_pause=false;}self.append_log(&s);self.status=s;}},Event::Done(s)=>{self.busy=false;self.transferring=false;self.pause.store(false,Ordering::Release);self.pause_pending=false;self.remote_pause=false;if s.starts_with("Ошибка:"){if let Some(p)=self.progress.as_mut(){p.interrupted();}}self.append_log(&s);self.status=s;self.refresh_book();self.refresh_storage();}}}
     if self.logo.is_none(){
         self.logo=Some(ctx.load_texture("brand",egui::ColorImage::from_rgba_unmultiplied([256,256],include_bytes!(concat!(env!("OUT_DIR"),"/icon.rgba"))),egui::TextureOptions::LINEAR));
         self.refresh_book();
@@ -210,7 +282,7 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
         for page in Page::ALL{
             if ui_style::nav(ui,page,self.page==page).clicked(){
                 self.page=page;
-                if page==Page::Contacts&&!self.busy{self.refresh_book();}
+                if page==Page::Contacts&&!self.busy{self.refresh_book();}if page==Page::Storage&&!self.busy{self.refresh_storage();}
             }
             ui.add_space(4.0);
         }
@@ -225,14 +297,12 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
             });
         });
     });
-    egui::TopBottomPanel::bottom("transfer_progress").frame(egui::Frame::new().fill(ui_style::CARD).inner_margin(12)).show(ctx,|ui|{
-        ui.label(self.status.lines().next().unwrap_or("Готово"));
-        if let Some(p)=&self.progress{
-            ui.add(egui::ProgressBar::new(p.fraction).fill(ui_style::ACCENT).text(format!("{:.1}%",p.fraction*100.0)));
-            ui.label(&p.text);
-        }else if self.transferring{ui.spinner();}
-        if self.transferring && ui.button("Отмена").clicked(){self.cancel.store(true,Ordering::Relaxed);}
-    });
+    if self.page!=Page::Transfer||(!self.transferring&&self.progress.is_none()){
+        egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(ui_style::CARD).inner_margin(12)).show(ctx,|ui|{
+            ui.label(self.status.lines().next().unwrap_or("Готово"));
+            if self.transferring&&ui.button("К передаче").clicked(){self.page=Page::Transfer;}
+        });
+    }
     egui::CentralPanel::default().frame(egui::Frame::new().fill(ui_style::BG).inner_margin(24)).show(ctx,|ui|{egui::ScrollArea::vertical().id_salt(self.page.title()).show(ui,|ui|{
         ui.set_width(ui.available_width());
         match self.page{
@@ -241,6 +311,7 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
             Page::Settings=>{ui.add_enabled_ui(!self.busy,|ui|self.settings_page(ui,ctx));return;},
             Page::Transfer=>{}
         }
+        if self.transferring||self.progress.is_some(){self.transfer_card(ui);return;}
         card(ui,|ui|{
         ui.add_enabled_ui(!self.busy,|ui|{
             let mut role=self.role;
@@ -288,11 +359,12 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
             if ui.button("Открыть .pfor").clicked(){if let Some(p)=rfd::FileDialog::new().pick_file(){match std::fs::metadata(&p).and_then(|m|if m.len()<=16384 {std::fs::read_to_string(p)}else{Err(std::io::Error::other("Файл слишком большой"))}){Ok(v)=>self.peer=v,Err(e)=>self.status=e.to_string()}}}egui::ScrollArea::vertical().id_salt("peer_json").max_height(90.0).show(ui,|ui|{ui.add(egui::TextEdit::multiline(&mut self.peer).desired_rows(3).hint_text("Или вставьте JSON"));});
             if ui.button(if self.role==Role::Send{"Выбрать файл"}else{"Выбрать папку"}).clicked(){self.path=if self.role==Role::Send{rfd::FileDialog::new().pick_file()}else{rfd::FileDialog::new().pick_folder()};}if let Some(p)=&self.path{ui.label(p.display().to_string());if self.role==Role::Send{if let Ok(m)=std::fs::metadata(p){ui.label(format_bytes(m.len()));}}}
             ui.label("Время запуска UTC (пусто = сейчас)");ui.add(egui::TextEdit::singleline(&mut self.scheduled).hint_text("ГГГГ-ММ-ДД ЧЧ:ММ"));
-            if ui.add_enabled(self.session.is_some() && self.path.is_some() && !self.peer.is_empty(),egui::Button::new(egui::RichText::new("Подключиться").color(egui::Color32::BLACK).strong()).fill(ui_style::ACCENT)).clicked(){if let Err(e)=perforator_core::scheduled_time(&self.scheduled){self.status=e.to_string();return;}let speed=match self.settings(){Ok(v)=>v,Err(e)=>{self.status=e.to_string();return;}};let scheduled=self.scheduled.clone();let mut session=self.session.take().unwrap();if let Err(e)=session.set_speed(speed){self.status=e.to_string();return;}let path=self.path.clone().unwrap();let peer=self.peer.clone();self.own.clear();self.qr_texture=None;self.qr_visible=false;self.busy=true;self.transferring=true;self.progress=None;self.cancel=Arc::new(AtomicBool::new(false));let c=self.cancel.clone();let tx=self.tx.clone();std::thread::spawn(move||{let status=tx.clone();let r=session.run_scheduled(&peer,&path,c,&move|s|{let _=status.send(Event::Status(s));},&scheduled);let _=tx.send(Event::Done(match r{Ok(p)=>format!("Готово: {}",p.display()),Err(e)=>format!("Ошибка: {e:#}")}));});}
+            if ui.add_enabled(self.session.is_some() && self.path.is_some() && !self.peer.is_empty(),egui::Button::new(egui::RichText::new("Подключиться").color(egui::Color32::BLACK).strong()).fill(ui_style::ACCENT)).clicked(){if let Err(e)=perforator_core::scheduled_time(&self.scheduled){self.status=e.to_string();return;}let speed=match self.settings(){Ok(v)=>v,Err(e)=>{self.status=e.to_string();return;}};let scheduled=self.scheduled.clone();let mut session=self.session.take().unwrap();if let Err(e)=session.set_speed(speed){self.status=e.to_string();return;}let path=self.path.clone().unwrap();let peer=self.peer.clone();self.own.clear();self.qr_texture=None;self.qr_visible=false;self.busy=true;self.transferring=true;self.progress=None;self.remote_pause=false;self.pause_pending=false;self.file_name=if self.role==Role::Send{path.file_name().map(|s|s.to_string_lossy().into_owned()).unwrap_or_default()}else{String::new()};if self.role==Role::Receive{self.storage_dir=Some(path.clone());}self.cancel=Arc::new(AtomicBool::new(false));self.pause=Arc::new(AtomicBool::new(false));let c=self.cancel.clone();let pause=self.pause.clone();let tx=self.tx.clone();std::thread::spawn(move||{let status=tx.clone();let r=session.run_controlled(&peer,&path,c,pause,&move|s|{let _=status.send(Event::Status(s));},&scheduled);let _=tx.send(Event::Done(match r{Ok(p)=>format!("Готово: {}",p.display()),Err(e)=>format!("Ошибка: {e:#}")}));});}
         });});
     });});
     if !self.busy{self.add_contact_window(ctx);}
     self.network_window(ctx);
+    self.details_window(ctx);
     if self.qr_visible {
         let mut open=self.qr_visible;
         egui::Window::new("QR-приглашение").open(&mut open).resizable(false).show(ctx,|ui|{

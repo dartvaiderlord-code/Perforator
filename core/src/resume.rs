@@ -266,6 +266,7 @@ pub(crate) async fn receive(dir:&Path,tx:&mut quinn::SendStream,rx:&mut quinn::R
     if verify_hash(&h.hash,&actual).is_err(){return Err(fatal("Итоговый BLAKE3 не совпал; файл не опубликован. Повторите сеанс для проверки блоков"));}
     drop(f);
     publish(&part,&target)?;
+    let _=std::fs::remove_file(dir.join(format!(".perforator-{id}.name")));
     finish_verified(tx,h.size,offset,started,report).await?;
     Ok(target)
 }

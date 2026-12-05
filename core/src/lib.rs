@@ -221,7 +221,7 @@ impl Session {
                 Ok(v)=>v,
                 Err(e)=>{if !peer_paused{report(format!("Подключение: {e:#}"));}last_error=e;continue;}
             };
-            peer_paused=false;attempt=attempt.min(13);
+            if peer_paused{attempt=1;}peer_paused=false;
             let remote=normalize_addr(conn.remote_address());
             if valid_addr(remote)&&self.mode.supports(remote){
                 peers.retain(|a|*a!=remote);peers.insert(0,remote);peers.truncate(16);

@@ -77,9 +77,9 @@ jobs:
       - run: mv release/app-debug.apk release/perforator-android.apk
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0-alpha.1-build-${{ github.run_number }}
+          tag_name: v1.0.0-alpha.2-build-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          name: Perforator 1.0.0 alpha.1 (UI stage 1, build ${{ github.run_number }})
+          name: Perforator 1.0.0 alpha.2 (UI stage 2, build ${{ github.run_number }})
           files: release/*
           prerelease: true
           generate_release_notes: true

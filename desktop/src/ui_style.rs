@@ -58,3 +58,11 @@ pub fn nav(ui:&mut egui::Ui,page:Page,selected:bool)->egui::Response{
     p.text(Pos2::new(rect.left()+37.,rect.center().y),egui::Align2::LEFT_CENTER,page.title(),egui::FontId::proportional(15.),if selected{Color32::WHITE}else{MUTED});
     response
 }
+
+pub fn stat(ui:&mut egui::Ui,value:&str,label:&str){
+    egui::Frame::new().fill(RAISED).corner_radius(9).inner_margin(12).show(ui,|ui|{
+        ui.set_min_width(ui.available_width());
+        ui.label(egui::RichText::new(value).size(19.0).strong());
+        ui.label(egui::RichText::new(label).small().color(MUTED));
+    });
+}
