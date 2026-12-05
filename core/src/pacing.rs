@@ -9,7 +9,7 @@ const PERIOD:Duration=Duration::from_secs(2);
 #[serde(rename_all="snake_case")]
 pub enum SpeedMode{Stable,Auto,Fast}
 impl SpeedMode{
-    pub fn label(self)->&'static str{match self{Self::Stable=>"Стабильность",Self::Auto=>"Автоматический",Self::Fast=>"Максимальная скорость"}}
+    pub fn label(self)->&'static str{match self{Self::Stable=>"Стабильный",Self::Auto=>"Автоматический",Self::Fast=>"Максимальная скорость"}}
     pub fn from_index(i:i32)->Self{match i{1=>Self::Auto,2=>Self::Fast,_=>Self::Stable}}
     pub fn index(self)->i32{match self{Self::Stable=>0,Self::Auto=>1,Self::Fast=>2}}
 }

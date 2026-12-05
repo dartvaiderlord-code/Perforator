@@ -79,3 +79,54 @@ pub fn stat(ui:&mut egui::Ui,value:&str,label:&str){
         ui.label(egui::RichText::new(label).small().color(muted()));
     });
 }
+
+// Native clipboard via the existing arboard dependency; cursor indices are Unicode scalar offsets.
+fn byte_at(s:&str,index:usize)->usize{s.char_indices().nth(index).map(|(n,_)|n).unwrap_or(s.len())}
+pub fn edit(ui:&mut egui::Ui,text:&mut String,multiline:bool,hint:&str,width:f32){
+    use egui::text::{CCursor,CCursorRange};
+    let mut output=if multiline{egui::TextEdit::multiline(text).desired_rows(3).desired_width(width).hint_text(hint).show(ui)}
+        else{egui::TextEdit::singleline(text).desired_width(width).hint_text(hint).show(ui)};
+    let count=text.chars().count();
+    let (lo,hi)=output.cursor_range.map(|r|{
+        let a=r.primary.ccursor.index.min(count);let b=r.secondary.ccursor.index.min(count);(a.min(b),a.max(b))
+    }).unwrap_or((count,count));
+    let mut cursor=None;
+    output.response.context_menu(|ui|{
+        if ui.add_enabled(lo!=hi,egui::Button::new("Вырезать       Ctrl+X")).clicked(){
+            let a=byte_at(text,lo);let b=byte_at(text,hi);
+            ui.ctx().copy_text(text[a..b].to_owned());text.replace_range(a..b,"");
+            cursor=Some((lo,lo));ui.close_menu();
+        }
+        if ui.add_enabled(lo!=hi,egui::Button::new("Копировать    Ctrl+C")).clicked(){
+            ui.ctx().copy_text(text[byte_at(text,lo)..byte_at(text,hi)].to_owned());ui.close_menu();
+        }
+        if ui.button("Вставить         Ctrl+V").clicked(){
+            if let Ok(mut clipboard)=arboard::Clipboard::new(){if let Ok(value)=clipboard.get_text(){
+                let value=if multiline{value}else{value.replace(['\r','\n']," ")};
+                if value.len()<=1024*1024{
+                    let a=byte_at(text,lo);let b=byte_at(text,hi);
+                    text.replace_range(a..b,&value);let end=lo+value.chars().count();cursor=Some((end,end));
+                }
+            }}ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Выделить всё    Ctrl+A").clicked(){cursor=Some((0,text.chars().count()));ui.close_menu();}
+    });
+    if let Some((a,b))=cursor{
+        output.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a),CCursor::new(b))));
+        output.state.store(ui.ctx(),output.response.id);output.response.request_focus();
+    }
+}
+fn settings_path()->Option<std::path::PathBuf>{dirs::data_local_dir().map(|p|p.join("Perforator").join("speed.json"))}
+pub fn load_settings()->Option<perforator_core::SpeedSettings>{
+    let s=std::fs::read_to_string(settings_path()?).ok()?;let v:perforator_core::SpeedSettings=serde_json::from_str(&s).ok()?;v.validate().ok()?;Some(v)
+}
+pub fn save_settings(v:perforator_core::SpeedSettings){
+    if let Some(path)=settings_path(){if let Some(dir)=path.parent(){let _=std::fs::create_dir_all(dir);}
+        if let Ok(s)=serde_json::to_string(&v){let _=std::fs::write(path,s);}
+    }
+}
+#[cfg(test)] mod tests{
+    use super::*;
+    #[test]fn unicode_selection(){assert_eq!(byte_at("а😀z",2),6);assert_eq!(byte_at("а😀z",99),7);}
+}
