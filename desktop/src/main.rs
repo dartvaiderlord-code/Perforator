@@ -41,16 +41,15 @@ impl App{
     }
     fn contact_page(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         let mut action:Option<(String,String)>=None;
+        ui.horizontal(|ui|{ui_style::heading(ui,"Контакты");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if primary(ui,"+ Добавить").clicked(){self.book_open=true;}});});
+        ui.add_space(12.0);
         card(ui,|ui|{
             ui.horizontal(|ui|{
                 if ui.button("Отправить").clicked()&&self.role!=Role::Send{self.change_role(Role::Send);}
                 if ui.button("Получить").clicked()&&self.role!=Role::Receive{self.change_role(Role::Receive);}
-                ui.label(if self.role==Role::Send{"Отправка"}else{"Получение"});
+
             });
-            ui.horizontal_wrapped(|ui|{
-                if primary(ui,"+ Добавить").clicked(){self.book_open=true;}
-                if ui.button("Обновить").clicked(){action=Some(("refresh".into(),String::new()));}
-            });
+
             ui.separator();
             if self.book.is_empty(){ui.label("Контактов пока нет.");}
             ui.vertical(|ui|{
@@ -68,7 +67,7 @@ impl App{
                             if let Some(v)=c.last{ui.small(format!("Последняя скорость: {:.2} МБ/с",v.mb_per_sec));}else{ui.small("Нет передач");}
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                                if ui.button("Передача").clicked(){action=Some(("open".into(),c.id.clone()));}
+                                if ui_style::action(ui,"Передача",90.0).clicked(){action=Some(("open".into(),c.id.clone()));}
                                 ui.menu_button("…",|ui|{
                                     if c.best.is_some()&&ui.button("Лучшие параметры").clicked(){action=Some(("best".into(),c.id.clone()));ui.close_menu();}
                                     if ui.button("Аватар").clicked(){action=Some(("avatar".into(),c.id.clone()));ui.close_menu();}
@@ -173,13 +172,11 @@ impl App{
     }
     fn settings_page(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         let before=self.settings().ok().map(|s|(s.mode,s.limit_mbps));
+        ui_style::heading(ui,"Настройки");ui.add_space(12.0);
         card(ui,|ui|{
             ui.label(egui::RichText::new("СКОРОСТЬ ПЕРЕДАЧИ").small().color(ui_style::muted()));
             for mode in [SpeedMode::Stable,SpeedMode::Auto,SpeedMode::Fast]{
-                let selected=self.speed_mode==mode;
-                let btn=egui::Button::new(egui::RichText::new(mode_name(mode)).strong())
-                    .fill(ui_style::card_color()).stroke(egui::Stroke::new(1.0,if selected{ui_style::ACCENT}else{ui_style::border()}));
-                if ui.add_sized([ui.available_width(),43.0],btn).clicked(){self.speed_mode=mode;}
+                if ui_style::speed_row(ui,mode,self.speed_mode==mode).clicked(){self.speed_mode=mode;}
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui|{
@@ -232,6 +229,7 @@ impl App{
         self.storage_entries=dir.and_then(|p|perforator_core::storage::list(p).ok()).unwrap_or_default();
     }
     fn storage_page(&mut self,ui:&mut egui::Ui){
+        ui_style::heading(ui,"Хранилище");ui.add_space(12.0);
         ui.horizontal_wrapped(|ui|{
             if ui.button("Выбрать папку").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){self.storage_dir=Some(p);self.refresh_storage();}}
             if ui.button("Обновить").clicked(){self.refresh_storage();}
@@ -242,11 +240,11 @@ impl App{
             if self.storage_entries.is_empty(){ui.label("Нет файлов");}
             for item in &self.storage_entries{
                 ui.horizontal(|ui|{
-                    ui.colored_label(ui_style::ACCENT,"▤");
+                    egui::Frame::new().fill(ui_style::raised()).corner_radius(8).inner_margin(12).show(ui,|ui|{ui.colored_label(ui_style::ACCENT,"▤");});
                     ui.vertical(|ui|{ui.strong(&item.title);ui.small(format!("{} · {}",format_bytes(item.bytes),if item.partial{"Незавершённый"}else{"Получен"}));});
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                         if ui.button("Удалить").clicked(){action=Some(("delete".into(),item.name.clone()));}
-                        if ui.button(if item.partial{"Продолжить"}else{"Открыть"}).clicked(){action=Some((if item.partial{"resume"}else{"open"}.into(),item.name.clone()));}
+                        if ui_style::action(ui,if item.partial{"Продолжить"}else{"Открыть"},98.0).clicked(){action=Some((if item.partial{"resume"}else{"open"}.into(),item.name.clone()));}
                     });
                 });ui.separator();
             }
@@ -335,13 +333,14 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
         if let Some(path)=ctx.input(|i|i.raw.dropped_files.iter().find_map(|f|f.path.clone().filter(|p|p.is_file()))){self.path=Some(path);}
     }
     if self.logo.is_none(){
+        ui_style::install(ctx,self.light_theme);
         self.logo=Some(ctx.load_texture("brand",egui::ColorImage::from_rgba_unmultiplied([256,256],include_bytes!(concat!(env!("OUT_DIR"),"/icon.rgba"))),egui::TextureOptions::LINEAR));
         self.refresh_book();
         if let Some(v)=ui_style::load_settings(){self.apply_settings(v);}
     }
-    egui::SidePanel::left("navigation").exact_width(205.0).resizable(false)
+    egui::SidePanel::left("navigation").exact_width(216.0).resizable(false)
         .frame(egui::Frame::new().fill(ui_style::card_color()).inner_margin(16)).show(ctx,|ui|{
-        ui.horizontal(|ui|{if let Some(t)=&self.logo{ui.image((t.id(),egui::vec2(37.0,37.0)));}ui.label(egui::RichText::new("Перфоратор").size(19.0).strong());});
+        ui.horizontal(|ui|{if let Some(t)=&self.logo{ui.image((t.id(),egui::vec2(37.0,37.0)));}ui.label(egui::RichText::new("Перфоратор").size(19.0).strong().color(ui_style::text_color()));});
         ui.add_space(25.0);
         for page in Page::ALL{
             if ui_style::nav(ui,page,self.page==page).clicked(){
@@ -353,15 +352,15 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
     });
     egui::TopBottomPanel::top("header").frame(egui::Frame::new().fill(ui_style::bg()).inner_margin(18)).show(ctx,|ui|{
         ui.horizontal(|ui|{
-            ui.label(egui::RichText::new(self.page.title()).size(24.0).strong());
+            ui.label(egui::RichText::new(self.page.title()).size(21.0).strong().color(ui_style::text_color()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                 egui::Frame::new().fill(ui_style::raised()).corner_radius(16).inner_margin(8).show(ui,|ui|{
-                    ui.horizontal(|ui|{ui.colored_label(ui_style::GREEN,"●");ui.label(mode_name(self.speed_mode));});
+                    ui.horizontal(|ui|{let (r,_)=ui.allocate_exact_size(egui::vec2(8.0,8.0),egui::Sense::hover());ui.painter().circle_filled(r.center(),3.5,ui_style::GREEN);ui_style::secondary(ui,mode_name(self.speed_mode));});
                 });
             });
         });
     });
-    if self.page!=Page::Transfer||(!self.transferring&&self.progress.is_none()){
+    if (self.status!="Готово"&&!self.status.is_empty()&&(self.page!=Page::Transfer||(!self.transferring&&self.progress.is_none())))||(self.transferring&&self.page!=Page::Transfer){
         egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(ui_style::card_color()).inner_margin(12)).show(ctx,|ui|{
             ui.label(self.status.lines().next().unwrap_or("Готово"));
             if self.transferring&&ui.button("К передаче").clicked(){self.page=Page::Transfer;}
@@ -369,6 +368,7 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
     }
     egui::CentralPanel::default().frame(egui::Frame::new().fill(ui_style::bg()).inner_margin(24)).show(ctx,|ui|{egui::ScrollArea::vertical().id_salt(self.page.title()).show(ui,|ui|{
         ui.set_width(ui.available_width());
+        ui.add_space(3.0);
         match self.page{
             Page::Contacts=>{ui.add_enabled_ui(!self.busy,|ui|self.contact_page(ui,ctx));return;},
             Page::Storage=>{ui.add_enabled_ui(!self.busy,|ui|self.storage_page(ui));return;},
@@ -376,23 +376,55 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
             Page::Transfer=>{}
         }
         if self.transferring||self.progress.is_some(){self.transfer_card(ui);return;}
+        ui_style::heading(ui,"Новая передача");
+        ui.add_space(12.0);
         card(ui,|ui|{
         ui.add_enabled_ui(!self.busy,|ui|{
             let mut role=self.role;
-            ui.horizontal(|ui|{ui.selectable_value(&mut role,Role::Send,"Отправить");ui.selectable_value(&mut role,Role::Receive,"Получить");});
+            ui.horizontal(|ui|{
+                let width=(ui.available_width()-ui.spacing().item_spacing.x)/2.0;
+                if ui_style::direction(ui,"Отправить",role==Role::Send,width).clicked(){role=Role::Send;}
+                if ui_style::direction(ui,"Получить",role==Role::Receive,width).clicked(){role=Role::Receive;}
+            });
             self.change_role(role);
-            ui.horizontal_wrapped(|ui|{
-                if ui.button("Выбрать контакт").clicked(){self.refresh_book();self.page=Page::Contacts;}
-                if let Some(id)=&self.active_contact{if let Some(c)=self.book.iter().find(|c|&c.id==id){ui.strong(&c.nick);}}
+            ui.add_space(14.0);
+            ui.strong("Абонент");
+            egui::Frame::new().fill(ui_style::bg()).corner_radius(10).stroke(egui::Stroke::new(1.0,ui_style::border())).inner_margin(14).show(ui,|ui|{
+                ui.horizontal(|ui|{
+                    if let Some(t)=&self.logo{ui.image((t.id(),egui::vec2(40.0,40.0)));}
+                    ui.vertical(|ui|{
+                        let nick=self.active_contact.as_ref().and_then(|id|self.book.iter().find(|c|&c.id==id)).map(|v|v.nick.as_str()).unwrap_or("Выберите абонента");
+                        ui.strong(nick);
+                        if self.session.is_some()&&!self.peer.trim().is_empty(){ui.colored_label(ui_style::GREEN,"Приглашения готовы");}
+                    });
+                });
+                ui.horizontal_wrapped(|ui|{
+                    if ui_style::action(ui,"Выбрать контакт",130.0).clicked(){self.refresh_book();self.page=Page::Contacts;}
+                    if ui_style::action(ui,"Новое подключение",150.0).clicked(){self.connection_open=true;}
+                });
             });
-            ui.horizontal_wrapped(|ui|{
-                if ui.button("Новое подключение").clicked(){self.connection_open=true;}
-                if self.session.is_some()&&!self.peer.trim().is_empty(){ui.colored_label(ui_style::GREEN,"Приглашения готовы");}
+            ui.add_space(14.0);
+            ui.strong(if self.role==Role::Send{"Файл"}else{"Папка назначения"});
+            egui::Frame::new().fill(ui_style::bg()).corner_radius(10).stroke(egui::Stroke::new(1.0,ui_style::border())).inner_margin(14).show(ui,|ui|{
+                ui.set_min_width(ui.available_width());
+                ui.vertical_centered(|ui|{
+                    ui.add_space(7.0);
+                    if let Some(p)=&self.path{
+                        ui.strong(p.file_name().map(|v|v.to_string_lossy().into_owned()).unwrap_or_else(||p.display().to_string()));
+                        if self.role==Role::Send{if let Ok(m)=std::fs::metadata(p){ui_style::secondary(ui,&format_bytes(m.len()));}}
+                    }else{
+                        ui.label(egui::RichText::new(if self.role==Role::Send{"Перетащите файл сюда"}else{"Выберите папку"}).size(17.0).color(ui_style::text_color()));
+                    }
+                    if ui_style::action(ui,if self.role==Role::Send{"Выбрать файл"}else{"Выбрать папку"},138.0).clicked(){
+                        let chosen=if self.role==Role::Send{rfd::FileDialog::new().pick_file()}else{rfd::FileDialog::new().pick_folder()};if chosen.is_some(){self.path=chosen;}
+                    }
+                    ui.add_space(7.0);
+                });
             });
-            ui.separator();
-            if ui.button(if self.role==Role::Send{"Выбрать файл"}else{"Выбрать папку"}).clicked(){let chosen=if self.role==Role::Send{rfd::FileDialog::new().pick_file()}else{rfd::FileDialog::new().pick_folder()};if chosen.is_some(){self.path=chosen;}}if let Some(p)=&self.path{ui.label(p.display().to_string());if self.role==Role::Send{if let Ok(m)=std::fs::metadata(p){ui.label(format_bytes(m.len()));}}}
+            ui.add_space(10.0);
             ui.collapsing("Запланировать передачу",|ui|{ui.label("Время UTC");ui_style::edit(ui,&mut self.scheduled,false,"ГГГГ-ММ-ДД ЧЧ:ММ",220.0);});
-            if ui.add_enabled(self.session.is_some() && self.path.is_some() && !self.peer.is_empty(),egui::Button::new(egui::RichText::new("Подключиться").color(egui::Color32::BLACK).strong()).fill(ui_style::ACCENT)).clicked(){if let Err(e)=perforator_core::scheduled_time(&self.scheduled){self.status=e.to_string();return;}let speed=match self.settings(){Ok(v)=>v,Err(e)=>{self.status=e.to_string();return;}};let scheduled=self.scheduled.clone();let mut session=self.session.take().unwrap();if let Err(e)=session.set_speed(speed){self.status=e.to_string();return;}let path=self.path.clone().unwrap();let peer=self.peer.clone();self.own.clear();self.qr_texture=None;self.qr_visible=false;self.busy=true;self.transferring=true;self.progress=None;self.remote_pause=false;self.pause_pending=false;self.file_name=if self.role==Role::Send{path.file_name().map(|s|s.to_string_lossy().into_owned()).unwrap_or_default()}else{String::new()};if self.role==Role::Receive{self.storage_dir=Some(path.clone());}self.cancel=Arc::new(AtomicBool::new(false));self.pause=Arc::new(AtomicBool::new(false));let c=self.cancel.clone();let pause=self.pause.clone();let tx=self.tx.clone();std::thread::spawn(move||{let status=tx.clone();let r=session.run_controlled(&peer,&path,c,pause,&move|s|{let _=status.send(Event::Status(s));},&scheduled);let _=tx.send(Event::Done(match r{Ok(p)=>format!("Готово: {}",p.display()),Err(e)=>format!("Ошибка: {e:#}")}));});}
+            ui.add_space(9.0);
+            if ui.add_enabled(self.session.is_some() && self.path.is_some() && !self.peer.is_empty(),egui::Button::new(egui::RichText::new("Подключиться").size(15.0).color(egui::Color32::BLACK).strong()).fill(ui_style::ACCENT).min_size(egui::vec2(168.0,44.0))).clicked(){if let Err(e)=perforator_core::scheduled_time(&self.scheduled){self.status=e.to_string();return;}let speed=match self.settings(){Ok(v)=>v,Err(e)=>{self.status=e.to_string();return;}};let scheduled=self.scheduled.clone();let mut session=self.session.take().unwrap();if let Err(e)=session.set_speed(speed){self.status=e.to_string();return;}let path=self.path.clone().unwrap();let peer=self.peer.clone();self.own.clear();self.qr_texture=None;self.qr_visible=false;self.busy=true;self.transferring=true;self.progress=None;self.remote_pause=false;self.pause_pending=false;self.file_name=if self.role==Role::Send{path.file_name().map(|s|s.to_string_lossy().into_owned()).unwrap_or_default()}else{String::new()};if self.role==Role::Receive{self.storage_dir=Some(path.clone());}self.cancel=Arc::new(AtomicBool::new(false));self.pause=Arc::new(AtomicBool::new(false));let c=self.cancel.clone();let pause=self.pause.clone();let tx=self.tx.clone();std::thread::spawn(move||{let status=tx.clone();let r=session.run_controlled(&peer,&path,c,pause,&move|s|{let _=status.send(Event::Status(s));},&scheduled);let _=tx.send(Event::Done(match r{Ok(p)=>format!("Готово: {}",p.display()),Err(e)=>format!("Ошибка: {e:#}")}));});}
         });});
     });});
     if !self.busy{self.add_contact_window(ctx);}
@@ -412,4 +444,4 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
         self.qr_visible=open;
     }
 }}
-fn main()->eframe::Result {eframe::run_native("Перфоратор",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([990.0,690.0]).with_min_inner_size([680.0,480.0]).with_icon(egui::IconData{rgba:include_bytes!(concat!(env!("OUT_DIR"),"/icon.rgba")).to_vec(),width:256,height:256}),..Default::default()},Box::new(|cc|{ui_style::install(&cc.egui_ctx,ui_style::load_theme());#[cfg(target_os="windows")] {if let Ok(bytes)=std::fs::read(r"C:\Windows\Fonts\segoeui.ttf"){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("cyrillic".into(),Arc::new(egui::FontData::from_owned(bytes)));fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,"cyrillic".into());cc.egui_ctx.set_fonts(fonts);}}Ok(Box::new(App::default()))}))}
+fn main()->eframe::Result {eframe::run_native("Перфоратор",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1060.0,700.0]).with_min_inner_size([680.0,480.0]).with_icon(egui::IconData{rgba:include_bytes!(concat!(env!("OUT_DIR"),"/icon.rgba")).to_vec(),width:256,height:256}),..Default::default()},Box::new(|cc|{ui_style::install(&cc.egui_ctx,ui_style::load_theme());#[cfg(target_os="windows")] {if let Ok(bytes)=std::fs::read(r"C:\Windows\Fonts\segoeui.ttf"){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("cyrillic".into(),Arc::new(egui::FontData::from_owned(bytes)));fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,"cyrillic".into());cc.egui_ctx.set_fonts(fonts);}}Ok(Box::new(App::default()))}))}

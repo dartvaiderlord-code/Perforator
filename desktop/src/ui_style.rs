@@ -28,7 +28,9 @@ impl Page{
 pub fn mode_name(mode:SpeedMode)->&'static str{match mode{SpeedMode::Stable=>"Стабильный",SpeedMode::Auto=>"Автоматический",SpeedMode::Fast=>"Максимальная скорость"}}
 pub fn install(ctx:&egui::Context,value:bool){
     LIGHT.store(value,std::sync::atomic::Ordering::Relaxed);
-    let mut style=(*ctx.style()).clone();
+    let theme=if value{egui::Theme::Light}else{egui::Theme::Dark};
+    ctx.set_theme(theme);
+    let mut style=egui::Style::default();
     let mut v=if value{egui::Visuals::light()}else{egui::Visuals::dark()};
     v.panel_fill=bg();v.window_fill=card_color();v.extreme_bg_color=bg();v.faint_bg_color=raised();
     v.override_text_color=Some(text_color());
@@ -42,20 +44,30 @@ pub fn install(ctx:&egui::Context,value:bool){
     v.widgets.inactive.bg_fill=raised();v.widgets.inactive.weak_bg_fill=raised();
     v.widgets.hovered.bg_fill=if value{Color32::from_rgb(220,225,232)}else{Color32::from_rgb(47,51,57)};v.widgets.hovered.weak_bg_fill=v.widgets.hovered.bg_fill;
     v.widgets.active.bg_fill=if value{Color32::from_rgb(250,221,185)}else{Color32::from_rgb(66,54,43)};v.widgets.active.weak_bg_fill=v.widgets.active.bg_fill;
+    v.widgets.noninteractive.bg_stroke=Stroke::new(1.0,border());
+    v.widgets.noninteractive.fg_stroke=Stroke::new(1.0,muted());
+    v.widgets.open.bg_fill=raised();v.widgets.open.weak_bg_fill=raised();
     style.visuals=v;
     style.spacing.item_spacing=Vec2::new(9.0,9.0);style.spacing.button_padding=Vec2::new(12.0,7.0);
     style.spacing.interact_size.y=34.0;
-    ctx.set_style(style);
+    style.text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(15.0));
+    style.text_styles.insert(egui::TextStyle::Button,egui::FontId::proportional(15.0));
+    style.text_styles.insert(egui::TextStyle::Small,egui::FontId::proportional(13.0));
+    style.text_styles.insert(egui::TextStyle::Heading,egui::FontId::proportional(25.0));
+    style.spacing.window_margin=egui::Margin::same(18);
+    style.spacing.menu_margin=egui::Margin::same(8);
+    ctx.set_style_of(theme,style);
+    ctx.request_repaint();
 }
 pub fn card<R>(ui:&mut egui::Ui,add:impl FnOnce(&mut egui::Ui)->R)->R{
     egui::Frame::new().fill(card_color()).stroke(Stroke::new(1.0,border())).corner_radius(12).inner_margin(18).show(ui,|ui|{ui.set_min_width(ui.available_width());add(ui)}).inner
 }
 pub fn primary(ui:&mut egui::Ui,text:&str)->egui::Response{
-    ui.add(egui::Button::new(egui::RichText::new(text).strong().color(Color32::BLACK)).fill(ACCENT).stroke(Stroke::NONE))
+    ui.add(egui::Button::new(egui::RichText::new(text).size(15.0).strong().color(Color32::from_rgb(24,19,14))).fill(ACCENT).stroke(Stroke::NONE).min_size(Vec2::new(112.0,42.0)))
 }
 pub fn nav(ui:&mut egui::Ui,page:Page,selected:bool)->egui::Response{
     let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),43.0),egui::Sense::click());
-    if selected||response.hovered(){ui.painter().rect_filled(rect,8,raised());}
+    if selected{ui.painter().rect_filled(rect,8,raised());}else if response.hovered(){ui.painter().rect_filled(rect,8,if light(){Color32::from_rgb(238,240,243)}else{Color32::from_rgb(31,34,37)});}
     let c=if selected{ACCENT}else{muted()};
     let center=Pos2::new(rect.left()+19.0,rect.center().y);
     let p=ui.painter();
@@ -130,4 +142,57 @@ pub fn save_settings(v:perforator_core::SpeedSettings){
 #[cfg(test)] mod tests{
     use super::*;
     #[test]fn unicode_selection(){assert_eq!(byte_at("а😀z",2),6);assert_eq!(byte_at("а😀z",99),7);}
+}
+
+pub fn action(ui:&mut egui::Ui,label:&str,min_width:f32)->egui::Response{
+    ui.add(egui::Button::new(egui::RichText::new(label).size(14.0)).fill(card_color())
+        .stroke(Stroke::new(1.0,border())).min_size(Vec2::new(min_width,40.0)))
+}
+pub fn heading(ui:&mut egui::Ui,label:&str){
+    ui.label(egui::RichText::new(label).size(26.0).strong().color(text_color()));
+}
+pub fn secondary(ui:&mut egui::Ui,label:&str){
+    ui.label(egui::RichText::new(label).size(13.0).color(muted()));
+}
+pub fn direction(ui:&mut egui::Ui,label:&str,selected:bool,width:f32)->egui::Response{
+    ui.add_sized([width.max(80.0),44.0],egui::Button::new(egui::RichText::new(label).size(15.0).strong()
+        .color(if selected{Color32::from_rgb(24,19,14)}else{text_color()}))
+        .fill(if selected{ACCENT}else{raised()}).stroke(Stroke::new(1.0,if selected{ACCENT}else{border()})))
+}
+pub fn speed_row(ui:&mut egui::Ui,mode:SpeedMode,selected:bool)->egui::Response{
+    let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),54.0),egui::Sense::click());
+    let p=ui.painter();
+    p.rect_filled(rect,10,if response.hovered(){raised()}else{card_color()});
+    p.rect_stroke(rect,10,Stroke::new(1.0,if selected{ACCENT}else{border()}),egui::StrokeKind::Inside);
+    let center=Pos2::new(rect.left()+20.0,rect.center().y);
+    let s=Stroke::new(1.6,ACCENT);
+    let at=|x:f32,y:f32|center+Vec2::new(x,y);
+    let pts=match mode{
+        SpeedMode::Stable=>vec![at(0.,-9.),at(8.,-5.),at(7.,3.),at(0.,9.),at(-7.,3.),at(-8.,-5.),at(0.,-9.)],
+        SpeedMode::Auto=>vec![at(-8.,5.),at(-2.,-1.),at(2.,3.),at(9.,-6.),at(3.,-6.),at(9.,-6.),at(9.,0.)],
+        SpeedMode::Fast=>vec![at(2.,-10.),at(-7.,1.),at(-1.,1.),at(-3.,10.),at(8.,-3.),at(2.,-3.),at(2.,-10.)],
+    };
+    p.add(egui::Shape::line(pts,s));
+    p.text(Pos2::new(rect.left()+40.,rect.center().y),egui::Align2::LEFT_CENTER,mode_name(mode),egui::FontId::proportional(15.),text_color());
+    let radio=Pos2::new(rect.right()-19.,rect.center().y);
+    p.circle_stroke(radio,6.0,Stroke::new(1.5,if selected{ACCENT}else{muted()}));
+    if selected{p.circle_filled(radio,3.0,ACCENT);}
+    response
+}
+#[cfg(test)]
+mod theme_tests{
+    use super::*;
+    #[test] fn chosen_theme_survives_opposite_system_theme(){
+        let ctx=egui::Context::default();
+        for light in [false,true,false]{
+            install(&ctx,light);
+            let system=if light{egui::Theme::Dark}else{egui::Theme::Light};
+            let _=ctx.run(egui::RawInput{system_theme:Some(system),..Default::default()},|ctx|{
+                assert_eq!(ctx.theme(),if light{egui::Theme::Light}else{egui::Theme::Dark});
+                assert_eq!(ctx.style().visuals.panel_fill,bg());
+                assert_eq!(ctx.style().visuals.override_text_color,Some(text_color()));
+                assert_eq!(ctx.style().spacing.interact_size.y,34.0);
+            });
+        }
+    }
 }
