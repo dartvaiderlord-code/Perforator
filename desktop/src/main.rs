@@ -108,7 +108,7 @@ impl App{
         if !self.book_open{return;}
         let mut open=self.book_open;let mut save=false;let mut go=false;
         egui::Window::new("Добавить контакт").open(&mut open).collapsible(false).resizable(false).show(ctx,|ui|{
-            ui.label("Ник");ui_style::edit(ui,&mut self.nick,false,"",ui.available_width());
+            ui.label("Ник");ui_style::edit(ui,&mut self.nick,false,"",0.0);
             if self.session.is_some()&&!self.peer.trim().is_empty(){
                 if primary(ui,"Сохранить контакт").clicked(){save=true;}
             }else{
@@ -161,7 +161,7 @@ impl App{
                     });
                 }
             });
-            if ui.button("Открыть .pfor").clicked(){if let Some(p)=rfd::FileDialog::new().pick_file(){match std::fs::metadata(&p).and_then(|m|if m.len()<=16384 {std::fs::read_to_string(p)}else{Err(std::io::Error::other("Файл слишком большой"))}){Ok(v)=>self.peer=v,Err(e)=>self.status=e.to_string()}}}egui::ScrollArea::vertical().id_salt("peer_json").max_height(90.0).show(ui,|ui|{ui_style::edit(ui,&mut self.peer,true,"Вставьте приглашение",ui.available_width());});
+            if ui.button("Открыть .pfor").clicked(){if let Some(p)=rfd::FileDialog::new().pick_file(){match std::fs::metadata(&p).and_then(|m|if m.len()<=16384 {std::fs::read_to_string(p)}else{Err(std::io::Error::other("Файл слишком большой"))}){Ok(v)=>self.peer=v,Err(e)=>self.status=e.to_string()}}}egui::ScrollArea::vertical().id_salt("peer_json").max_height(90.0).show(ui,|ui|{ui_style::edit(ui,&mut self.peer,true,"Вставьте приглашение",0.0);});
 
             if self.session.is_some()&&!self.peer.trim().is_empty(){
                 ui.horizontal_wrapped(|ui|{if primary(ui,"Готово").clicked(){done=true;}if ui.button("Добавить контакт").clicked(){done=true;self.book_open=true;}});
@@ -217,9 +217,9 @@ impl App{
                 egui::ComboBox::from_id_salt("ip_mode").selected_text(if self.ipv6{"Только IPv6"}else{"IPv4 + IPv6 (авто)"}).show_ui(ui,|ui|{
                     ui.selectable_value(&mut self.ipv6,false,"IPv4 + IPv6 (авто)");ui.selectable_value(&mut self.ipv6,true,"Только IPv6");
                 });
-                ui.label("UDP-порт");ui_style::edit(ui,&mut self.port,false,"",ui.available_width());
-                ui.label("Дополнительные IP:порт");ui_style::edit(ui,&mut self.manual,false,"",ui.available_width());
-                ui.label("STUN-серверы");ui_style::edit(ui,&mut self.stun,false,"",ui.available_width());
+                ui.label("UDP-порт");ui_style::edit(ui,&mut self.port,false,"",0.0);
+                ui.label("Дополнительные IP:порт");ui_style::edit(ui,&mut self.manual,false,"",0.0);
+                ui.label("STUN-серверы");ui_style::edit(ui,&mut self.stun,false,"",0.0);
                 ui.checkbox(&mut self.open_router,"Разрешить открытие порта на роутере");
                 ui.checkbox(&mut self.predict,"Прогноз портов по STUN");
             });

@@ -84,6 +84,7 @@ pub fn stat(ui:&mut egui::Ui,value:&str,label:&str){
 fn byte_at(s:&str,index:usize)->usize{s.char_indices().nth(index).map(|(n,_)|n).unwrap_or(s.len())}
 pub fn edit(ui:&mut egui::Ui,text:&mut String,multiline:bool,hint:&str,width:f32){
     use egui::text::{CCursor,CCursorRange};
+    let width=if width<=0.0{ui.available_width()}else{width};
     let mut output=if multiline{egui::TextEdit::multiline(text).desired_rows(3).desired_width(width).hint_text(hint).show(ui)}
         else{egui::TextEdit::singleline(text).desired_width(width).hint_text(hint).show(ui)};
     let count=text.chars().count();
