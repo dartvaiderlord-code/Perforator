@@ -322,13 +322,14 @@ public class MainActivity extends Activity {
     private class DialogScroll extends ScrollView{
         DialogScroll(){super(MainActivity.this);setFillViewport(false);setVerticalScrollBarEnabled(true);}
         @Override protected void onMeasure(int widthSpec,int heightSpec){
-            int cap=Math.max(dp(96),(int)(getResources().getDisplayMetrics().heightPixels*0.62f));
+            int height=getResources().getDisplayMetrics().heightPixels;
+            int cap=Math.max(dp(48),Math.min((int)(height*0.62f),height-dp(190)));
             if(View.MeasureSpec.getMode(heightSpec)!=View.MeasureSpec.UNSPECIFIED)cap=Math.min(cap,View.MeasureSpec.getSize(heightSpec));
             super.onMeasure(widthSpec,View.MeasureSpec.makeMeasureSpec(cap,View.MeasureSpec.AT_MOST));
         }
     }
     private android.app.Dialog brandedDialog(String title,String message,View content,String secondary,DialogAction onSecondary,String primary,DialogAction onPrimary){
-        final android.app.Dialog dialog=new android.app.Dialog(this,lightTheme?R.style.PerforatorLightTheme:R.style.PerforatorTheme);
+        final android.app.Dialog dialog=new android.app.Dialog(this,lightTheme?R.style.PerforatorLightDialog:R.style.PerforatorDarkDialog);
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
         LinearLayout panel=column();panel.setBackground(shape(CARD,16,BORDER));panel.setPadding(dp(18),dp(16),dp(18),dp(16));
         panel.setFocusableInTouchMode(true);
@@ -340,7 +341,7 @@ public class MainActivity extends Activity {
         DialogScroll scroll=new DialogScroll();LinearLayout body=column();
         if(message!=null&&!message.isEmpty())body.addView(dialogText(message));
         if(content!=null){detach(content);body.addView(content,new LinearLayout.LayoutParams(-1,-2));}
-        scroll.addView(body,new ScrollView.LayoutParams(-1,-2));LinearLayout.LayoutParams bodyParams=new LinearLayout.LayoutParams(-1,-2);bodyParams.topMargin=dp(12);panel.addView(scroll,bodyParams);
+        scroll.addView(body,new ScrollView.LayoutParams(-1,-2));LinearLayout.LayoutParams bodyParams=new LinearLayout.LayoutParams(-1,-2,1f);bodyParams.topMargin=dp(12);panel.addView(scroll,bodyParams);
         if(primary!=null||secondary!=null){
             LinearLayout footer=new LinearLayout(this);footer.setGravity(android.view.Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams footerParams=new LinearLayout.LayoutParams(-1,-2);footerParams.topMargin=dp(16);panel.addView(footer,footerParams);
@@ -359,7 +360,7 @@ public class MainActivity extends Activity {
         android.view.Window window=dialog.getWindow();
         if(window!=null){
             window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
-            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);window.setDimAmount(0.62f);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);window.setDimAmount(0.62f);window.setGravity(android.view.Gravity.CENTER);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         }
         panel.requestFocus();dialog.show();

@@ -23,4 +23,18 @@
         <item name="android:colorControlNormal">#525B66</item>
         <item name="android:colorControlActivated">#FFAE4D</item>
     </style>
+    <style name="PerforatorDarkDialog" parent="android:style/Theme.Material.Dialog">
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:colorAccent">#FFAE4D</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+    <style name="PerforatorLightDialog" parent="android:style/Theme.Material.Light.Dialog">
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:colorAccent">#FFAE4D</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
 </resources>
