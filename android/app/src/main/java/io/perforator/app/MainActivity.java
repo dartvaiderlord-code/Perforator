@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private final Handler handler=new Handler(Looper.getMainLooper());
     private int BG=0xff121315,CARD=0xff1b1d20,RAISED=0xff23272b,BORDER=0xff35393e,TEXT=0xffebedf0,MUTED=0xff9fa8b2; private static final int ACCENT=0xffffae4d; private boolean lightTheme=false; private Button lightButton,darkButton;
-    private LinearLayout root,advanced,screen,nav,setupPanel,transferCard,connectionPanel; private android.app.AlertDialog connectionDialog,networkDialog; private Button connectionButton; private TextView connectionStatus; private boolean restoringSettings=false; private TextView transferTitle,transferFile,transferNick,transferPercent,transferAmount,statSpeed,statEta,statIntegrity; private Button pauseButton,detailsButton; private boolean paused=false,remotePaused=false,pausePending=false,finishedCard=false,verifiedCard=false,hasProgress=false,canPause=false; private final Button[] modeButtons=new Button[3]; private final LinearLayout[] pages=new LinearLayout[4]; private final TextView[] navLabels=new TextView[4]; private final NavGlyph[] navIcons=new NavGlyph[4]; private ScrollView pageScroll; private TextView pageTitle,modePill; private int page=0; private EditText port,manual,stun,peer,scheduled; private CheckBox ipv6,openRouter,predict; private RadioGroup roles; private Spinner speedMode,speedUnit; private EditText speedLimit; private Button contactsButton; private String activeContact="",contactNick="",avatarContact="";
+    private LinearLayout root,advanced,screen,nav,setupPanel,transferCard,connectionPanel; private android.app.Dialog connectionDialog,networkDialog; private Button connectionButton; private TextView connectionStatus; private boolean restoringSettings=false; private TextView transferTitle,transferFile,transferNick,transferPercent,transferAmount,statSpeed,statEta,statIntegrity; private Button pauseButton,detailsButton; private boolean paused=false,remotePaused=false,pausePending=false,finishedCard=false,verifiedCard=false,hasProgress=false,canPause=false; private final Button[] modeButtons=new Button[3]; private final LinearLayout[] pages=new LinearLayout[4]; private final TextView[] navLabels=new TextView[4]; private final NavGlyph[] navIcons=new NavGlyph[4]; private ScrollView pageScroll; private TextView pageTitle,modePill; private int page=0; private EditText port,manual,stun,peer,scheduled; private CheckBox ipv6,openRouter,predict; private RadioGroup roles; private Spinner speedMode,speedUnit; private EditText speedLimit; private Button contactsButton; private String activeContact="",contactNick="",avatarContact="";
     private TextView status,fileLabel,progressLabel; private ProgressBar progressBar; private Button create,save,copy,load,pick,start,cancel,export,showQr,saveQr,scanQr,loadQr;
     private String own=""; private Uri selected; private String selectedName=""; private File received;  private boolean busy=false,transferring=false; private int role=0;
     private static final int PICK_FILE=1, LOAD_CONFIG=2, SAVE_CONFIG=3, EXPORT_FILE=4, SAVE_QR=5, LOAD_QR=6, SCAN_QR=7, PICK_AVATAR=8, CAMERA_PERMISSION=101;
@@ -113,15 +113,22 @@ public class MainActivity extends Activity {
         speedMode=new Spinner(this);speedMode.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Стабильный","Автоматический","Максимальная скорость"}));root.addView(speedMode);speedMode.setVisibility(View.GONE);for(int i=0;i<3;i++){final int idx=i;modeButtons[i]=button(new String[]{"Стабильный","Автоматический","Максимальная скорость"}[i],()->{speedMode.setSelection(idx);updateModes();});}speedMode.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(android.widget.AdapterView<?> p,View v,int i,long id){modePill.setText(new String[]{"Стабильный","Автоматический","Максимальная скорость"}[i]);updateModes();saveSpeed();}public void onNothingSelected(android.widget.AdapterView<?> p){}});
         label("Ограничение скорости");speedLimit=edit("0","",false);speedLimit.setInputType(android.text.InputType.TYPE_CLASS_NUMBER|android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
         speedUnit=new Spinner(this);speedUnit.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Мбит/с","МБ/с"}));root.addView(speedUnit);
-        root=pageCard(pages[3]);label("Оформление");LinearLayout themes=new LinearLayout(this);root.addView(themes);lightButton=new Button(this);lightButton.setText("Светлая");styleButton(lightButton,false);lightButton.setOnClickListener(v->changeTheme(true));themes.addView(lightButton,new LinearLayout.LayoutParams(0,-2,1f));darkButton=new Button(this);darkButton.setText("Тёмная");styleButton(darkButton,false);darkButton.setOnClickListener(v->changeTheme(false));themes.addView(darkButton,new LinearLayout.LayoutParams(0,-2,1f));updateThemeButtons();
-        button("Расширенные настройки сети",this::showNetwork);LinearLayout main=root;advanced=column();advanced.setPadding(dp(18),dp(10),dp(18),dp(10));root=advanced;
+        root=pageCard(pages[3]);label("Оформление");
+        LinearLayout themes=new LinearLayout(this);
+        LinearLayout.LayoutParams themeRow=new LinearLayout.LayoutParams(-1,-2);themeRow.setMargins(0,dp(6),0,dp(10));root.addView(themes,themeRow);
+        lightButton=new Button(this);lightButton.setText("Светлая");styleButton(lightButton,false);lightButton.setOnClickListener(v->changeTheme(true));
+        LinearLayout.LayoutParams leftTheme=new LinearLayout.LayoutParams(0,-2,1f);leftTheme.setMarginEnd(dp(5));themes.addView(lightButton,leftTheme);
+        darkButton=new Button(this);darkButton.setText("Тёмная");styleButton(darkButton,false);darkButton.setOnClickListener(v->changeTheme(false));
+        LinearLayout.LayoutParams rightTheme=new LinearLayout.LayoutParams(0,-2,1f);rightTheme.setMarginStart(dp(5));themes.addView(darkButton,rightTheme);updateThemeButtons();
+        Button networkButton=button("Расширенные настройки сети",this::showNetwork);settingsSpacing(networkButton);
+        LinearLayout main=root;advanced=column();advanced.setPadding(0,0,0,dp(4));root=advanced;
         ipv6=new CheckBox(this);ipv6.setText("Только IPv6");root.addView(ipv6);openRouter=new CheckBox(this);openRouter.setText("Разрешить открытие порта на роутере");root.addView(openRouter);
         label("UDP-порт");port=edit("Порт","0",false);port.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         label("Дополнительные IP:порт");manual=edit("[IPv6]:порт или IPv4:порт","",false);
         label("STUN-серверы");stun=edit("host:port, host:port","",false);predict=new CheckBox(this);predict.setText("Прогноз портов по STUN");root.addView(predict);root=main;
-        button("Диагностика и журнал",this::showLog);
+        Button logButton=button("Диагностика и журнал",this::showLog);settingsSpacing(logButton);
         root=pageCard(setupPanel);connectionButton=button("Новое подключение",this::showConnection);
-        LinearLayout form=root;connectionPanel=column();connectionPanel.setPadding(dp(18),dp(10),dp(18),dp(10));root=connectionPanel;connectionStatus=label("Создайте своё приглашение");connectionStatus.setTextColor(MUTED);
+        LinearLayout form=root;connectionPanel=column();connectionPanel.setPadding(0,0,0,dp(4));root=connectionPanel;connectionStatus=label("Создайте своё приглашение");connectionStatus.setTextColor(MUTED);
         create=button("Создать приглашение",this::prepare);showQr=button("Показать QR",this::displayQr);saveQr=button("Сохранить QR (PNG)",()->document(Intent.ACTION_CREATE_DOCUMENT,SAVE_QR,"connection-qr.png"));save=button("Сохранить .pfor",()->document(Intent.ACTION_CREATE_DOCUMENT,SAVE_CONFIG,"connection.pfor"));copy=button("Копировать приглашение",()->{((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Perforator invitation",own));status.setText("Скопировано. Не публикуйте ключ сеанса.");});label("Приглашение содержит секрет. Передавайте только доверенному участнику.");
         scanQr=button("Сканировать QR камерой",this::scanQr);loadQr=button("Прочитать QR с картинки",()->document(Intent.ACTION_OPEN_DOCUMENT,LOAD_QR,null));load=button("Открыть приглашение .pfor",()->document(Intent.ACTION_OPEN_DOCUMENT,LOAD_CONFIG,null));peer=edit("Вставьте приглашение","",true);peer.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int a,int b,int c){}public void afterTextChanged(android.text.Editable s){if(start!=null)refresh();}});root=form;
         pick=button("Выбрать файл",()->document(Intent.ACTION_OPEN_DOCUMENT,PICK_FILE,null));fileLabel=label("Файл не выбран");scheduled=edit("ГГГГ-ММ-ДД ЧЧ:ММ","",false);scheduled.setVisibility(View.GONE);Button schedule=button("Запланировать передачу (UTC)",()->scheduled.setVisibility(scheduled.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));start=button("Подключиться",this::transfer);styleButton(start,true);export=button("Сохранить полученный файл в выбранную папку",()->{if(received!=null)document(Intent.ACTION_CREATE_DOCUMENT,EXPORT_FILE,received.getName());});
@@ -140,7 +147,7 @@ public class MainActivity extends Activity {
         statSpeed=stat(stats,"МБ/с");statEta=stat(stats,"Осталось");statIntegrity=stat(stats,"Целостность");statIntegrity.setText("BLAKE3");
         progressLabel=new TextView(this);progressLabel.setVisibility(View.GONE);
         LinearLayout actions=new LinearLayout(this);root.addView(actions);LinearLayout cardRoot=root;root=column();pauseButton=button("Пауза",this::togglePause);styleButton(pauseButton,true);actions.addView(root,new LinearLayout.LayoutParams(0,-2,1f));root=column();cancel=button("Отмена",this::cancelCard);actions.addView(root,new LinearLayout.LayoutParams(0,-2,1f));root=cardRoot;
-        detailsButton=button("Подробнее",()->new android.app.AlertDialog.Builder(this).setTitle("Подробнее").setMessage(progressLabel.getText()+"\n\n"+nativeLog()).setPositiveButton("Закрыть",null).show());
+        detailsButton=button("Подробнее",()->brandedDialog("Подробнее",progressLabel.getText()+"\n\n"+nativeLog(),null,null,null,"Закрыть",null));
         root=content;
         LinearLayout footer=column();footer.setTag("flat-card");footer.setBackgroundColor(CARD);footer.setPadding(dp(16),dp(4),dp(16),dp(4));screen.addView(footer);root=footer;
         status=label("Готово");status.setMaxLines(2);status.setTextColor(MUTED);root=content;
@@ -203,7 +210,7 @@ public class MainActivity extends Activity {
         if(read!=size||!MessageDigest.isEqual(expected.digest(),actual.digest()))throw new IOException("Экспорт не прошёл проверку SHA-256; внутренняя копия сохранена");
         if(!source.delete())throw new IOException("Экспорт проверен, но внутренняя копия не удалена");
     }
-    private void showLog(){new android.app.AlertDialog.Builder(this).setTitle("Диагностика и журнал").setMessage(nativeLog()).setPositiveButton("Закрыть",null).setNeutralButton("Копировать",(dialog,which)->((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Perforator log",nativeLog()))).show();}
+    private void showLog(){brandedDialog("Диагностика и журнал",nativeLog(),null,"Копировать",d->{((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Perforator log",nativeLog()));}, "Закрыть",null);}
     private void showStorage(){
         pages[2].removeAllViews();LinearLayout panel=pageCard(pages[2]);
         String raw=nativeStorage(receivedDir().getAbsolutePath());if(failed(raw)){status.setText(raw==null?"Ошибка хранилища":raw);return;}
@@ -220,9 +227,9 @@ public class MainActivity extends Activity {
                 Button use=new Button(this);use.setText(partial?"Продолжить":"Открыть");styleButton(use,false);actions.addView(use,new LinearLayout.LayoutParams(0,-2,1f));
                 use.setOnClickListener(x->{if(partial){finishedCard=false;hideProgress();navigate(0);if(role!=1)roles.check(roles.getChildAt(1).getId());status.setText("Выберите контакт для докачки");refresh();}else{received=f;document(Intent.ACTION_CREATE_DOCUMENT,EXPORT_FILE,f.getName());}});
                 Button del=new Button(this);del.setText("Удалить");styleButton(del,false);actions.addView(del,new LinearLayout.LayoutParams(0,-2,1f));
-                del.setOnClickListener(x->new android.app.AlertDialog.Builder(this).setTitle("Удалить файл?").setMessage(title).setNegativeButton("Отмена",null).setPositiveButton("Удалить",(a,b)->{
+                del.setOnClickListener(x->confirm("Удалить файл?",title,"Удалить",()->{
                     String result=nativeDeleteStored(receivedDir().getAbsolutePath(),name);if(!failed(result)&&f.equals(received))received=null;status.setText(failed(result)?result:"Файл удалён");showStorage();refresh();
-                }).show());
+                }));
             }
         }catch(Exception ex){status.setText("Ошибка хранилища: "+ex.getMessage());}
     }
@@ -263,7 +270,7 @@ public class MainActivity extends Activity {
                             case 1:navigate(0);openContact(id,true);break;
                             case 2:avatarContact=id;document(Intent.ACTION_OPEN_DOCUMENT,PICK_AVATAR,null);break;
                             case 3:String res=nativeContactAvatar(bookPath(),id,"");status.setText(failed(res)?res:"Аватар сброшен");showContacts();break;
-                            case 4:new android.app.AlertDialog.Builder(this).setTitle("Удалить "+nick+"?").setMessage("Будут удалены локальные ключи профиля.").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(a,b)->{String res2=nativeDeleteContact(bookPath(),id);if(!failed(res2)&&id.equals(activeContact)){nativeDiscard();activeContact="";contactNick="";own="";peer.setText("");refresh();}status.setText(failed(res2)?res2:"Контакт удалён");showContacts();}).show();break;
+                            case 4:confirm("Удалить "+nick+"?","Будут удалены локальные ключи профиля.","Удалить",()->{String res2=nativeDeleteContact(bookPath(),id);if(!failed(res2)&&id.equals(activeContact)){nativeDiscard();activeContact="";contactNick="";own="";peer.setText("");refresh();}status.setText(failed(res2)?res2:"Контакт удалён");showContacts();});break;
                         }return true;
                     });menu.show();
                 });
@@ -271,7 +278,7 @@ public class MainActivity extends Activity {
         }catch(Exception e){status.setText("Контакты: "+e.getMessage());}
     }
     private void askNick(){
-        EditText name=new EditText(this);name.setHint("Ник");name.setText(contactNick);new android.app.AlertDialog.Builder(this).setTitle("Сохранить контакт").setMessage("Второй участник также должен сохранить свои приглашения.").setView(name).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",(d,w)->saveContact(name.getText().toString())).show();
+        EditText name=new EditText(this);name.setHint("Ник");name.setText(contactNick);name.setSingleLine(true);name.setTextColor(TEXT);name.setHintTextColor(MUTED);name.setBackground(shape(BG,8,BORDER));name.setPadding(dp(12),dp(10),dp(12),dp(10));brandedDialog("Сохранить контакт","Второй участник также должен сохранить свои приглашения.",name,"Отмена",null,"Сохранить",d->{if(name.getText().toString().trim().isEmpty()){name.setError("Введите ник");return;}d.dismiss();saveContact(name.getText().toString());});
     }
     private void saveContact(String nick){
         try{
@@ -301,19 +308,84 @@ public class MainActivity extends Activity {
         TextView value=new TextView(this);value.setTextColor(TEXT);value.setTextSize(16);value.setTypeface(null,android.graphics.Typeface.BOLD);value.setText("—");tile.addView(value);
         TextView text=new TextView(this);text.setTextColor(MUTED);text.setTextSize(11);text.setText(caption);tile.addView(text);return value;
     }
+    private void settingsSpacing(Button b){
+        LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)b.getLayoutParams();lp.setMargins(0,dp(6),0,dp(6));b.setLayoutParams(lp);
+    }
     private void detach(View v){if(v.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)v.getParent()).removeView(v);}
+    // All app-owned modal windows use the same palette and controls as the main screen.
+    // The system's document picker, permission requests and keyboard remain native.
+    private interface DialogAction{void run(android.app.Dialog dialog);}
+    private TextView dialogText(String value){
+        TextView text=new TextView(this);text.setText(value);text.setTextSize(14);text.setTextColor(MUTED);
+        text.setPadding(0,0,0,dp(8));text.setLineSpacing(dp(2),1f);return text;
+    }
+    private class DialogScroll extends ScrollView{
+        DialogScroll(){super(MainActivity.this);setFillViewport(false);setVerticalScrollBarEnabled(true);}
+        @Override protected void onMeasure(int widthSpec,int heightSpec){
+            int cap=Math.max(dp(96),(int)(getResources().getDisplayMetrics().heightPixels*0.62f));
+            if(View.MeasureSpec.getMode(heightSpec)!=View.MeasureSpec.UNSPECIFIED)cap=Math.min(cap,View.MeasureSpec.getSize(heightSpec));
+            super.onMeasure(widthSpec,View.MeasureSpec.makeMeasureSpec(cap,View.MeasureSpec.AT_MOST));
+        }
+    }
+    private android.app.Dialog brandedDialog(String title,String message,View content,String secondary,DialogAction onSecondary,String primary,DialogAction onPrimary){
+        final android.app.Dialog dialog=new android.app.Dialog(this,lightTheme?R.style.PerforatorLightTheme:R.style.PerforatorTheme);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        LinearLayout panel=column();panel.setBackground(shape(CARD,16,BORDER));panel.setPadding(dp(18),dp(16),dp(18),dp(16));
+        panel.setFocusableInTouchMode(true);
+        LinearLayout header=new LinearLayout(this);header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView heading=new TextView(this);heading.setText(title);heading.setTextColor(TEXT);heading.setTextSize(20);heading.setTypeface(null,android.graphics.Typeface.BOLD);
+        header.addView(heading,new LinearLayout.LayoutParams(0,-2,1f));
+        Button close=new Button(this);close.setText("×");close.setContentDescription("Закрыть");styleButton(close,false);close.setTextSize(20);close.setMinWidth(0);close.setMinimumWidth(0);close.setPadding(0,0,0,0);
+        close.setOnClickListener(v->dialog.dismiss());header.addView(close,new LinearLayout.LayoutParams(dp(44),dp(44)));panel.addView(header);
+        DialogScroll scroll=new DialogScroll();LinearLayout body=column();
+        if(message!=null&&!message.isEmpty())body.addView(dialogText(message));
+        if(content!=null){detach(content);body.addView(content,new LinearLayout.LayoutParams(-1,-2));}
+        scroll.addView(body,new ScrollView.LayoutParams(-1,-2));LinearLayout.LayoutParams bodyParams=new LinearLayout.LayoutParams(-1,-2);bodyParams.topMargin=dp(12);panel.addView(scroll,bodyParams);
+        if(primary!=null||secondary!=null){
+            LinearLayout footer=new LinearLayout(this);footer.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams footerParams=new LinearLayout.LayoutParams(-1,-2);footerParams.topMargin=dp(16);panel.addView(footer,footerParams);
+            if(secondary!=null){
+                Button b=new Button(this);b.setText(secondary);styleButton(b,false);
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1f);if(primary!=null)lp.setMarginEnd(dp(8));footer.addView(b,lp);
+                b.setOnClickListener(v->{if(onSecondary==null)dialog.dismiss();else onSecondary.run(dialog);});
+            }
+            if(primary!=null){
+                Button b=new Button(this);b.setText(primary);styleButton(b,true);
+                footer.addView(b,new LinearLayout.LayoutParams(0,-2,1f));
+                b.setOnClickListener(v->{if(onPrimary==null)dialog.dismiss();else onPrimary.run(dialog);});
+            }
+        }
+        dialog.setContentView(panel);dialog.setCanceledOnTouchOutside(false);
+        android.view.Window window=dialog.getWindow();
+        if(window!=null){
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);window.setDimAmount(0.62f);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        }
+        panel.requestFocus();dialog.show();
+        if(window!=null){int width=Math.min(dp(500),getResources().getDisplayMetrics().widthPixels-dp(32));window.setLayout(width,WindowManager.LayoutParams.WRAP_CONTENT);}
+        return dialog;
+    }
+    private void confirm(String title,String message,String primary,Runnable action){
+        brandedDialog(title,message,null,"Отмена",null,primary,d->{d.dismiss();action.run();});
+    }
     private void showConnection(){
         if(connectionDialog!=null&&connectionDialog.isShowing())return;
-        detach(connectionPanel);ScrollView scroll=new ScrollView(this);scroll.addView(connectionPanel);
-        connectionDialog=new android.app.AlertDialog.Builder(this).setTitle("Новое подключение").setView(scroll).setPositiveButton("Готово",(d,w)->refresh()).setNeutralButton("Добавить контакт",(d,w)->{if(!own.isEmpty()&&!peer.getText().toString().trim().isEmpty())askNick();else status.setText("Сначала обменяйтесь приглашениями");}).create();
-        connectionDialog.show();connectionDialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{if(busy)return;if(own.isEmpty()||peer.getText().toString().trim().isEmpty()){connectionStatus.setText("Нужны оба приглашения");return;}connectionDialog.dismiss();refresh();});
+        connectionDialog=brandedDialog("Новое подключение",null,connectionPanel,"Добавить контакт",d->{
+            if(busy)return;
+            if(own.isEmpty()||peer.getText().toString().trim().isEmpty()){connectionStatus.setText("Нужны оба приглашения");return;}
+            d.dismiss();askNick();
+        },"Готово",d->{
+            if(busy)return;
+            if(own.isEmpty()||peer.getText().toString().trim().isEmpty()){connectionStatus.setText("Нужны оба приглашения");return;}
+            d.dismiss();refresh();
+        });
     }
     private void showNetwork(){
         if(networkDialog!=null&&networkDialog.isShowing())return;
-        detach(advanced);ScrollView scroll=new ScrollView(this);scroll.addView(advanced);
-        networkDialog=new android.app.AlertDialog.Builder(this).setTitle("Настройки сети").setView(scroll).setPositiveButton("Сохранить",null).create();
-        networkDialog.show();networkDialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-            try{int n=Integer.parseInt(port.getText().toString());if(n<0||n>65535)throw new NumberFormatException();networkDialog.dismiss();}
+        recolor(advanced,MUTED);
+        networkDialog=brandedDialog("Настройки сети",null,advanced,null,null,"Сохранить",d->{
+            try{int n=Integer.parseInt(port.getText().toString());if(n<0||n>65535)throw new NumberFormatException();d.dismiss();}
             catch(NumberFormatException e){port.setError("0–65535");}
         });
     }
@@ -415,7 +487,7 @@ public class MainActivity extends Activity {
             ImageView view=new ImageView(this);view.setImageBitmap(bitmap);view.setScaleType(ImageView.ScaleType.FIT_CENTER);view.setAdjustViewBounds(true);
             view.setBackgroundColor(android.graphics.Color.WHITE);view.setPadding(dp(8),dp(8),dp(8),dp(8));
             if(view.getDrawable()!=null)view.getDrawable().setFilterBitmap(false);
-            new android.app.AlertDialog.Builder(this).setTitle("QR-приглашение").setMessage("Отсканируйте другим устройством. QR содержит секрет сеанса.").setView(view).setPositiveButton("Закрыть",null).show();
+            brandedDialog("QR-приглашение","Отсканируйте другим устройством. QR содержит секрет сеанса.",view,null,null,"Закрыть",null);
         }catch(Exception e){status.setText("Ошибка QR: "+e.getMessage());}
     }
     private void scanQr(){
