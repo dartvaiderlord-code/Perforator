@@ -2,7 +2,7 @@
 use perforator_core::{Role,Session,SpeedMode,SpeedSettings,contacts::{self,View,Network},progress::{Progress,format_bytes}};
 use eframe::egui;
 mod ui_style;
-use ui_style::{Page,mode_name,card,primary};
+use ui_style::{Page,card,primary};
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};
 enum Event { ContactPrepared(Result<(Session,String,String,View,SpeedSettings),String>), QrRead(Result<String,String>), Prepared(Result<(Session,String),String>), Status(String), Done(String) }
 struct App { connection_open:bool, light_theme:bool, pause:Arc<AtomicBool>, remote_pause:bool, pause_pending:bool, file_name:String, details_open:bool, storage_entries:Vec<perforator_core::storage::Entry>, page:Page, logo:Option<egui::TextureHandle>, storage_dir:Option<PathBuf>, network_open:bool, progress:Option<Progress>, transferring:bool, speed_mode:SpeedMode, limit:String, limit_mb:bool, book_path:Option<PathBuf>, book:Vec<View>, book_open:bool, nick:String, active_contact:Option<String>, avatars:std::collections::HashMap<String,egui::TextureHandle>, qr_texture:Option<egui::TextureHandle>, qr_visible:bool, role:Role, ipv6:bool, open_router:bool, predict:bool, scheduled:String, log:Vec<String>, port:String, manual:String, stun:String, own:String, peer:String, path:Option<PathBuf>, session:Option<Session>, status:String, busy:bool, cancel:Arc<AtomicBool>, tx:mpsc::Sender<Event>, rx:mpsc::Receiver<Event> }
@@ -10,6 +10,13 @@ impl Default for App{fn default()->Self{let(tx,rx)=mpsc::channel();Self{connecti
 impl App{
     fn settings(&self)->anyhow::Result<SpeedSettings>{SpeedSettings::parse(self.speed_mode,&self.limit,self.limit_mb)}
     fn apply_settings(&mut self,s:SpeedSettings){self.speed_mode=s.mode;self.limit=if s.limit_mbps>0.0{s.limit_mbps.to_string()}else{String::new()};self.limit_mb=false;}
+    fn select_speed_mode(&mut self,mode:SpeedMode){
+        if self.busy{return;}
+        self.speed_mode=mode;
+        // Preserve the last valid limit on disk if the limit field is being edited.
+        let s=self.settings().unwrap_or_else(|_|SpeedSettings{mode,limit_mbps:ui_style::load_settings().unwrap_or_default().limit_mbps});
+        ui_style::save_settings(s);
+    }
     fn network(&self)->Network{Network{ipv6:self.ipv6,manual:self.manual.clone(),stun:self.stun.clone(),router:self.open_router,predict:self.predict}}
     fn refresh_book(&mut self){
         if let Some(p)=&self.book_path{
@@ -176,7 +183,7 @@ impl App{
         card(ui,|ui|{
             ui.label(egui::RichText::new("СКОРОСТЬ ПЕРЕДАЧИ").small().color(ui_style::muted()));
             for mode in [SpeedMode::Stable,SpeedMode::Auto,SpeedMode::Fast]{
-                if ui_style::speed_row(ui,mode,self.speed_mode==mode).clicked(){self.speed_mode=mode;}
+                if ui_style::speed_row(ui,mode,self.speed_mode==mode).clicked(){self.select_speed_mode(mode);}
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui|{
@@ -354,9 +361,7 @@ impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::F
         ui.horizontal(|ui|{
             ui.label(egui::RichText::new(self.page.title()).size(21.0).strong().color(ui_style::text_color()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                egui::Frame::new().fill(ui_style::raised()).corner_radius(16).inner_margin(8).show(ui,|ui|{
-                    ui.horizontal(|ui|{let (r,_)=ui.allocate_exact_size(egui::vec2(8.0,8.0),egui::Sense::hover());ui.painter().circle_filled(r.center(),3.5,ui_style::GREEN);ui_style::secondary(ui,mode_name(self.speed_mode));});
-                });
+                if let Some(mode)=ui_style::mode_picker(ui,self.speed_mode,!self.busy){self.select_speed_mode(mode);}
             });
         });
     });

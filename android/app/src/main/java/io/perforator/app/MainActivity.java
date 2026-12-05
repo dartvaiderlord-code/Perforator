@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private final Handler handler=new Handler(Looper.getMainLooper());
     private int BG=0xff121315,CARD=0xff1b1d20,RAISED=0xff23272b,BORDER=0xff35393e,TEXT=0xffebedf0,MUTED=0xff9fa8b2; private static final int ACCENT=0xffffae4d; private boolean lightTheme=false; private Button lightButton,darkButton;
-    private LinearLayout root,advanced,screen,nav,setupPanel,transferCard,connectionPanel; private android.app.Dialog connectionDialog,networkDialog; private Button connectionButton; private TextView connectionStatus; private boolean restoringSettings=false; private TextView transferTitle,transferFile,transferNick,transferPercent,transferAmount,statSpeed,statEta,statIntegrity; private Button pauseButton,detailsButton; private boolean paused=false,remotePaused=false,pausePending=false,finishedCard=false,verifiedCard=false,hasProgress=false,canPause=false; private final Button[] modeButtons=new Button[3]; private final LinearLayout[] pages=new LinearLayout[4]; private final TextView[] navLabels=new TextView[4]; private final NavGlyph[] navIcons=new NavGlyph[4]; private ScrollView pageScroll; private TextView pageTitle,modePill; private int page=0; private EditText port,manual,stun,peer,scheduled; private CheckBox ipv6,openRouter,predict; private RadioGroup roles; private Spinner speedMode,speedUnit; private EditText speedLimit; private Button contactsButton; private String activeContact="",contactNick="",avatarContact="";
+    private LinearLayout root,advanced,screen,nav,setupPanel,transferCard,connectionPanel; private android.app.Dialog connectionDialog,networkDialog; private Button connectionButton; private TextView connectionStatus; private boolean restoringSettings=false; private TextView transferTitle,transferFile,transferNick,transferPercent,transferAmount,statSpeed,statEta,statIntegrity; private Button pauseButton,detailsButton; private boolean paused=false,remotePaused=false,pausePending=false,finishedCard=false,verifiedCard=false,hasProgress=false,canPause=false; private final Button[] modeButtons=new Button[3]; private final LinearLayout[] pages=new LinearLayout[4]; private final TextView[] navLabels=new TextView[4]; private final NavGlyph[] navIcons=new NavGlyph[4]; private ScrollView pageScroll; private TextView pageTitle,modePill; private int page=0; private EditText port,manual,stun,peer,scheduled; private CheckBox ipv6,openRouter,predict; private RadioGroup roles; private Spinner speedUnit; private int chosenSpeedMode=0; private PopupWindow speedPopup; private static final String[] SPEED_NAMES={"Стабильный","Автоматический","Максимальная скорость"}; private EditText speedLimit; private Button contactsButton; private String activeContact="",contactNick="",avatarContact="";
     private TextView status,fileLabel,progressLabel; private ProgressBar progressBar; private Button create,save,copy,load,pick,start,cancel,export,showQr,saveQr,scanQr,loadQr;
     private String own=""; private Uri selected; private String selectedName=""; private File received;  private boolean busy=false,transferring=false; private int role=0;
     private static final int PICK_FILE=1, LOAD_CONFIG=2, SAVE_CONFIG=3, EXPORT_FILE=4, SAVE_QR=5, LOAD_QR=6, SCAN_QR=7, PICK_AVATAR=8, CAMERA_PERMISSION=101;
@@ -101,8 +101,8 @@ public class MainActivity extends Activity {
         screen=column();screen.setTag("screen");screen.setBackgroundColor(BG);setContentView(screen);
         LinearLayout header=new LinearLayout(this);header.setGravity(android.view.Gravity.CENTER_VERTICAL);header.setPadding(dp(16),dp(12),dp(16),dp(10));
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.perforator);header.addView(icon,new LinearLayout.LayoutParams(dp(34),dp(34)));
-        TextView brand=new TextView(this);brand.setText("Перфоратор");brand.setTextColor(TEXT);brand.setTextSize(18);brand.setTypeface(null,android.graphics.Typeface.BOLD);brand.setPadding(dp(8),0,0,0);header.addView(brand,new LinearLayout.LayoutParams(0,-2,1f));
-        modePill=new TextView(this);modePill.setText("Стабильный");modePill.setTextColor(MUTED);modePill.setTextSize(12);modePill.setTag("pill");modePill.setBackground(shape(RAISED,16,BORDER));modePill.setPadding(dp(10),dp(6),dp(10),dp(6));header.addView(modePill);screen.addView(header);
+        TextView brand=new TextView(this);brand.setText("Перфоратор");brand.setTextColor(TEXT);brand.setTextSize(18);brand.setTypeface(null,android.graphics.Typeface.BOLD);brand.setPadding(dp(8),0,dp(6),0);brand.setSingleLine(true);brand.setEllipsize(android.text.TextUtils.TruncateAt.END);brand.setAutoSizeTextTypeUniformWithConfiguration(12,18,1,android.util.TypedValue.COMPLEX_UNIT_SP);header.addView(brand,new LinearLayout.LayoutParams(0,dp(36),1f));
+        modePill=new TextView(this);modePill.setTextSize(12);modePill.setTag("pill");modePill.setSingleLine(true);modePill.setGravity(android.view.Gravity.CENTER);modePill.setMinHeight(dp(40));modePill.setPadding(dp(10),0,dp(10),0);modePill.setFocusable(true);modePill.setOnClickListener(v->showSpeedPopup());header.addView(modePill,new LinearLayout.LayoutParams(-2,-2));updateModePill();screen.addView(header);
         pageTitle=new TextView(this);pageTitle.setText("Передача");pageTitle.setTextColor(TEXT);pageTitle.setTextSize(25);pageTitle.setTypeface(null,android.graphics.Typeface.BOLD);pageTitle.setPadding(dp(16),dp(8),dp(16),dp(10));screen.addView(pageTitle);
         pageScroll=new ScrollView(this);pageScroll.setFillViewport(true);LinearLayout holder=column();holder.setPadding(dp(16),dp(6),dp(16),dp(12));pageScroll.addView(holder);screen.addView(pageScroll,new LinearLayout.LayoutParams(-1,0,1f));
         for(int i=0;i<4;i++){pages[i]=column();holder.addView(pages[i],new LinearLayout.LayoutParams(-1,-2));pages[i].setVisibility(i==0?View.VISIBLE:View.GONE);}
@@ -110,7 +110,7 @@ public class MainActivity extends Activity {
         roles=new RadioGroup(this);roles.setOrientation(RadioGroup.HORIZONTAL);RadioButton s=new RadioButton(this);s.setText("Отправить");s.setId(View.generateViewId());roles.addView(s);RadioButton r=new RadioButton(this);r.setText("Получить");r.setId(View.generateViewId());roles.addView(r);root.addView(roles);roles.check(s.getId());roles.setOnCheckedChangeListener((g,id)->{role=id==s.getId()?0:1;nativeDiscard();own="";activeContact="";contactNick="";peer.setText("");selected=null;selectedName="";fileLabel.setText(role==0?"Файл не выбран":"Сохранение в папку приложения");refresh();});
         contactsButton=button("Выбрать контакт",()->navigate(1));
         root=pageCard(pages[3]);label("Скорость передачи");
-        speedMode=new Spinner(this);speedMode.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Стабильный","Автоматический","Максимальная скорость"}));root.addView(speedMode);speedMode.setVisibility(View.GONE);for(int i=0;i<3;i++){final int idx=i;modeButtons[i]=button(new String[]{"Стабильный","Автоматический","Максимальная скорость"}[i],()->{speedMode.setSelection(idx);updateModes();});}speedMode.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(android.widget.AdapterView<?> p,View v,int i,long id){modePill.setText(new String[]{"Стабильный","Автоматический","Максимальная скорость"}[i]);updateModes();saveSpeed();}public void onNothingSelected(android.widget.AdapterView<?> p){}});
+        for(int i=0;i<3;i++){final int idx=i;modeButtons[i]=button(SPEED_NAMES[i],()->selectSpeedMode(idx));}
         label("Ограничение скорости");speedLimit=edit("0","",false);speedLimit.setInputType(android.text.InputType.TYPE_CLASS_NUMBER|android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
         speedUnit=new Spinner(this);speedUnit.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Мбит/с","МБ/с"}));root.addView(speedUnit);
         root=pageCard(pages[3]);label("Оформление");
@@ -155,9 +155,9 @@ public class MainActivity extends Activity {
         for(int i=0;i<4;i++){final int index=i;LinearLayout item=column();item.setGravity(android.view.Gravity.CENTER);NavGlyph glyph=new NavGlyph(i);navIcons[i]=glyph;item.addView(glyph,new LinearLayout.LayoutParams(dp(26),dp(26)));TextView text=new TextView(this);navLabels[i]=text;text.setText(PAGE_NAMES[i]);text.setTextSize(11);text.setGravity(android.view.Gravity.CENTER);text.setTextColor(i==0?ACCENT:MUTED);item.addView(text,new LinearLayout.LayoutParams(-1,-2));item.setMinimumHeight(dp(54));item.setContentDescription(PAGE_NAMES[i]);item.setOnClickListener(v->navigate(index));nav.addView(item,new LinearLayout.LayoutParams(0,-2,1f));}screen.addView(nav);
         restoreSpeed();refresh();worker.execute(this::cleanLegacyCache);handler.post(new Runnable(){public void run(){if(transferring){String v=nativeStatus();if(v!=null&&!v.isEmpty()){status.setText(v);if(v.equals("Передача приостановлена"))pausePending=false;if(v.equals("Пауза у абонента"))remotePaused=true;if(v.startsWith("Прямой защищённый канал")||v.startsWith("Возобновление передачи"))remotePaused=false;}updateProgress();updateCard();}handler.postDelayed(this,transferring?500:1000);}});
     }
-    private void refresh(){boolean ready=!busy;updateCard();updateModes();if(connectionStatus!=null)connectionStatus.setText(!own.isEmpty()?"Своё приглашение готово":busy?"Создание приглашения…":"Создайте своё приглашение");if(connectionButton!=null){connectionButton.setEnabled(ready);connectionButton.setText(!own.isEmpty()&&!peer.getText().toString().trim().isEmpty()?"Приглашения готовы":"Новое подключение");}if(lightButton!=null)lightButton.setEnabled(ready);if(darkButton!=null)darkButton.setEnabled(ready);if(busy&&(page==1||page==2)){page=0;pageTitle.setText(PAGE_NAMES[0]);for(int i=0;i<4;i++){pages[i].setVisibility(i==0?View.VISIBLE:View.GONE);if(navLabels[i]!=null){navLabels[i].setTextColor(i==0?ACCENT:MUTED);navIcons[i].invalidate();}}}for(int i=0;i<roles.getChildCount();i++)roles.getChildAt(i).setEnabled(ready);ipv6.setEnabled(ready&&own.isEmpty());openRouter.setEnabled(ready&&own.isEmpty());predict.setEnabled(ready&&own.isEmpty());speedMode.setEnabled(ready);for(Button b:modeButtons)if(b!=null)b.setEnabled(ready);speedUnit.setEnabled(ready);speedLimit.setEnabled(ready);contactsButton.setEnabled(ready);scheduled.setEnabled(ready);port.setEnabled(ready&&own.isEmpty());manual.setEnabled(ready&&own.isEmpty());stun.setEnabled(ready&&own.isEmpty());create.setEnabled(ready);showQr.setEnabled(ready&&!own.isEmpty());saveQr.setEnabled(ready&&!own.isEmpty());scanQr.setEnabled(ready);loadQr.setEnabled(ready);save.setEnabled(ready&&!own.isEmpty());copy.setEnabled(ready&&!own.isEmpty());load.setEnabled(ready);peer.setEnabled(ready);pick.setVisibility(role==0?View.VISIBLE:View.GONE);pick.setEnabled(ready);start.setEnabled(ready&&!own.isEmpty()&&!peer.getText().toString().trim().isEmpty()&&(role==1||selected!=null));export.setVisibility(received==null?View.GONE:View.VISIBLE);export.setEnabled(ready&&received!=null);if(busy||!own.isEmpty())getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}
-    private void prepare(){if(!validSpeed())return;int p;try{p=Integer.parseInt(port.getText().toString());if(p<0||p>65535)throw new NumberFormatException();}catch(Exception e){status.setText("Неверный порт");return;}final int rr=role,v6=ipv6.isChecked()?1:0,router=openRouter.isChecked()?1:0,guess=predict.isChecked()?1:0,mode=speedMode.getSelectedItemPosition(),unit=speedUnit.getSelectedItemPosition();final String limit=speedLimit.getText().toString();String m=manual.getText().toString(),st=stun.getText().toString();own="";activeContact="";contactNick="";hideProgress();busy=true;refresh();status.setText("Создание приглашения…");worker.execute(()->{String v=nativeCreate(rr,v6,p,m,st,router,guess,mode,limit,unit);runOnUiThread(()->{busy=false;if(v==null||v.startsWith("ERROR:")){status.setText(v==null?"Ошибка JNI":v);}else{own=v;status.setText("Приглашение готово. Не закрывайте приложение.\n"+nativeStatus());}refresh();if(v==null||v.startsWith("ERROR:"))connectionStatus.setText(v==null?"Ошибка JNI":v);});});}
-    private void transfer(){if(!validSpeed())return;String when=scheduled.getText().toString();String validation=nativeValidateTime(when);if(validation==null||!validation.isEmpty()){status.setText(validation==null?"Ошибка времени":validation);return;}String p=peer.getText().toString();if(p.trim().isEmpty()){status.setText("Откройте приглашение второго устройства");showConnection();return;}int rr=role;final int mode=speedMode.getSelectedItemPosition(),unit=speedUnit.getSelectedItemPosition();final String limit=speedLimit.getText().toString();final Uri sourceUri=selected;final String sourceName=selectedName;File dest=receivedDir();if(rr==1&&!dest.isDirectory()&&!dest.mkdirs()){status.setText("Не удалось создать папку");return;}own="";hideProgress();paused=false;remotePaused=false;pausePending=false;finishedCard=false;verifiedCard=false;hasProgress=false;canPause=false;transferNick.setText(contactNick.isEmpty()?"Абонент":contactNick);transferFile.setText(sourceName.isEmpty()?"Получение файла":sourceName);busy=true;transferring=true;nativeArmCancel();refresh();status.setText("Подключение…");worker.execute(()->{
+    private void refresh(){boolean ready=!busy;updateCard();updateModes();if(connectionStatus!=null)connectionStatus.setText(!own.isEmpty()?"Своё приглашение готово":busy?"Создание приглашения…":"Создайте своё приглашение");if(connectionButton!=null){connectionButton.setEnabled(ready);connectionButton.setText(!own.isEmpty()&&!peer.getText().toString().trim().isEmpty()?"Приглашения готовы":"Новое подключение");}if(lightButton!=null)lightButton.setEnabled(ready);if(darkButton!=null)darkButton.setEnabled(ready);if(busy&&(page==1||page==2)){page=0;pageTitle.setText(PAGE_NAMES[0]);for(int i=0;i<4;i++){pages[i].setVisibility(i==0?View.VISIBLE:View.GONE);if(navLabels[i]!=null){navLabels[i].setTextColor(i==0?ACCENT:MUTED);navIcons[i].invalidate();}}}for(int i=0;i<roles.getChildCount();i++)roles.getChildAt(i).setEnabled(ready);ipv6.setEnabled(ready&&own.isEmpty());openRouter.setEnabled(ready&&own.isEmpty());predict.setEnabled(ready&&own.isEmpty());modePill.setEnabled(ready);if(!ready&&speedPopup!=null)speedPopup.dismiss();for(Button b:modeButtons)if(b!=null)b.setEnabled(ready);speedUnit.setEnabled(ready);speedLimit.setEnabled(ready);contactsButton.setEnabled(ready);scheduled.setEnabled(ready);port.setEnabled(ready&&own.isEmpty());manual.setEnabled(ready&&own.isEmpty());stun.setEnabled(ready&&own.isEmpty());create.setEnabled(ready);showQr.setEnabled(ready&&!own.isEmpty());saveQr.setEnabled(ready&&!own.isEmpty());scanQr.setEnabled(ready);loadQr.setEnabled(ready);save.setEnabled(ready&&!own.isEmpty());copy.setEnabled(ready&&!own.isEmpty());load.setEnabled(ready);peer.setEnabled(ready);pick.setVisibility(role==0?View.VISIBLE:View.GONE);pick.setEnabled(ready);start.setEnabled(ready&&!own.isEmpty()&&!peer.getText().toString().trim().isEmpty()&&(role==1||selected!=null));export.setVisibility(received==null?View.GONE:View.VISIBLE);export.setEnabled(ready&&received!=null);if(busy||!own.isEmpty())getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);}
+    private void prepare(){if(!validSpeed())return;int p;try{p=Integer.parseInt(port.getText().toString());if(p<0||p>65535)throw new NumberFormatException();}catch(Exception e){status.setText("Неверный порт");return;}final int rr=role,v6=ipv6.isChecked()?1:0,router=openRouter.isChecked()?1:0,guess=predict.isChecked()?1:0,mode=chosenSpeedMode,unit=speedUnit.getSelectedItemPosition();final String limit=speedLimit.getText().toString();String m=manual.getText().toString(),st=stun.getText().toString();own="";activeContact="";contactNick="";hideProgress();busy=true;refresh();status.setText("Создание приглашения…");worker.execute(()->{String v=nativeCreate(rr,v6,p,m,st,router,guess,mode,limit,unit);runOnUiThread(()->{busy=false;if(v==null||v.startsWith("ERROR:")){status.setText(v==null?"Ошибка JNI":v);}else{own=v;status.setText("Приглашение готово. Не закрывайте приложение.\n"+nativeStatus());}refresh();if(v==null||v.startsWith("ERROR:"))connectionStatus.setText(v==null?"Ошибка JNI":v);});});}
+    private void transfer(){if(!validSpeed())return;String when=scheduled.getText().toString();String validation=nativeValidateTime(when);if(validation==null||!validation.isEmpty()){status.setText(validation==null?"Ошибка времени":validation);return;}String p=peer.getText().toString();if(p.trim().isEmpty()){status.setText("Откройте приглашение второго устройства");showConnection();return;}int rr=role;final int mode=chosenSpeedMode,unit=speedUnit.getSelectedItemPosition();final String limit=speedLimit.getText().toString();final Uri sourceUri=selected;final String sourceName=selectedName;File dest=receivedDir();if(rr==1&&!dest.isDirectory()&&!dest.mkdirs()){status.setText("Не удалось создать папку");return;}own="";hideProgress();paused=false;remotePaused=false;pausePending=false;finishedCard=false;verifiedCard=false;hasProgress=false;canPause=false;transferNick.setText(contactNick.isEmpty()?"Абонент":contactNick);transferFile.setText(sourceName.isEmpty()?"Получение файла":sourceName);busy=true;transferring=true;nativeArmCancel();refresh();status.setText("Подключение…");worker.execute(()->{
         String result;
         try{
             if(rr==0){
@@ -233,7 +233,7 @@ public class MainActivity extends Activity {
             }
         }catch(Exception ex){status.setText("Ошибка хранилища: "+ex.getMessage());}
     }
-    private boolean validSpeed(){String v=nativeValidateSpeed(speedMode.getSelectedItemPosition(),speedLimit.getText().toString(),speedUnit.getSelectedItemPosition());if(v==null||!v.isEmpty()){status.setText(v==null?"Ошибка лимита":v);return false;}return true;}
+    private boolean validSpeed(){String v=nativeValidateSpeed(chosenSpeedMode,speedLimit.getText().toString(),speedUnit.getSelectedItemPosition());if(v==null||!v.isEmpty()){status.setText(v==null?"Ошибка лимита":v);return false;}return true;}
     private String bookPath(){return new File(new File(getFilesDir(),"contacts"),"contacts.json").getAbsolutePath();}
     private boolean failed(String v){return v==null||v.startsWith("ERROR:");}
     private String speedName(org.json.JSONObject sample){
@@ -283,7 +283,7 @@ public class MainActivity extends Activity {
     private void saveContact(String nick){
         try{
             org.json.JSONObject n=new org.json.JSONObject();n.put("ipv6",ipv6.isChecked());n.put("manual",manual.getText().toString());n.put("stun",stun.getText().toString());n.put("router",openRouter.isChecked());n.put("predict",predict.isChecked());
-            String raw=nativeSaveContact(bookPath(),nick,peer.getText().toString(),n.toString(),speedMode.getSelectedItemPosition(),speedLimit.getText().toString(),speedUnit.getSelectedItemPosition());
+            String raw=nativeSaveContact(bookPath(),nick,peer.getText().toString(),n.toString(),chosenSpeedMode,speedLimit.getText().toString(),speedUnit.getSelectedItemPosition());
             if(failed(raw)){status.setText(raw==null?"Ошибка контакта":raw);return;}
             org.json.JSONObject v=new org.json.JSONObject(raw);activeContact=v.getString("id");contactNick=v.getString("nick");status.setText("Контакт сохранён: "+contactNick);if(page==1)showContacts();
         }catch(Exception e){status.setText("Контакты: "+e.getMessage());}
@@ -297,7 +297,7 @@ public class MainActivity extends Activity {
                 org.json.JSONObject out=new org.json.JSONObject(raw),v=out.getJSONObject("view"),n=v.getJSONObject("network");
                 own=out.getString("own");peer.setText(out.getString("peer"));activeContact=v.getString("id");contactNick=v.getString("nick");
                 port.setText(""+v.getInt("port"));ipv6.setChecked(n.getBoolean("ipv6"));manual.setText(n.getString("manual"));stun.setText(n.getString("stun"));openRouter.setChecked(n.getBoolean("router"));predict.setChecked(n.getBoolean("predict"));
-                speedMode.setSelection(out.getInt("mode"));speedUnit.setSelection(0);double lim=out.getDouble("limit");speedLimit.setText(lim==0?"":java.math.BigDecimal.valueOf(lim).stripTrailingZeros().toPlainString());
+                chosenSpeedMode=clampSpeedMode(out.getInt("mode"));speedUnit.setSelection(0);double lim=out.getDouble("limit");speedLimit.setText(lim==0?"":java.math.BigDecimal.valueOf(lim).stripTrailingZeros().toPlainString());updateModes();saveSpeed();
                 status.setText("Контакт готов: "+contactNick+". На втором устройстве выберите противоположную роль.");
             }catch(Exception e){status.setText(e.getMessage());}refresh();
         });});
@@ -392,16 +392,17 @@ public class MainActivity extends Activity {
     }
     private void restoreSpeed(){
         android.content.SharedPreferences prefs=getSharedPreferences("ui",MODE_PRIVATE);restoringSettings=true;
-        speedMode.setSelection(Math.max(0,Math.min(2,prefs.getInt("speedMode",0))));speedLimit.setText(prefs.getString("speedLimit",""));speedUnit.setSelection(prefs.getInt("speedUnit",0)==1?1:0);restoringSettings=false;
+        chosenSpeedMode=clampSpeedMode(prefs.getInt("speedMode",0));speedLimit.setText(prefs.getString("speedLimit",""));speedUnit.setSelection(prefs.getInt("speedUnit",0)==1?1:0);restoringSettings=false;
         speedLimit.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int a,int b,int c){}public void afterTextChanged(android.text.Editable s){saveSpeed();}});
         speedUnit.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(android.widget.AdapterView<?> p,View v,int i,long id){saveSpeed();}public void onNothingSelected(android.widget.AdapterView<?> p){}});
         updateModes();
     }
     private void saveSpeed(){
-        if(restoringSettings||speedMode==null||speedLimit==null||speedUnit==null)return;
+        if(restoringSettings||speedLimit==null||speedUnit==null)return;
         String text=speedLimit.getText().toString();
-        String validation=nativeValidateSpeed(speedMode.getSelectedItemPosition(),text,speedUnit.getSelectedItemPosition());
-        if(validation!=null&&validation.isEmpty())getSharedPreferences("ui",MODE_PRIVATE).edit().putInt("speedMode",speedMode.getSelectedItemPosition()).putString("speedLimit",text).putInt("speedUnit",speedUnit.getSelectedItemPosition()).apply();
+        String validation=nativeValidateSpeed(chosenSpeedMode,text,speedUnit.getSelectedItemPosition());
+        android.content.SharedPreferences.Editor prefs=getSharedPreferences("ui",MODE_PRIVATE).edit().putInt("speedMode",chosenSpeedMode);
+        if(validation!=null&&validation.isEmpty())prefs.putString("speedLimit",text).putInt("speedUnit",speedUnit.getSelectedItemPosition());prefs.apply();
     }
     private void setPalette(){
         BG=lightTheme?0xfff3f4f6:0xff121315;CARD=lightTheme?0xffffffff:0xff1b1d20;RAISED=lightTheme?0xffe9ecf0:0xff23272b;
@@ -432,8 +433,42 @@ public class MainActivity extends Activity {
         else if(v instanceof TextView){TextView t=(TextView)v;t.setTextColor(t.getCurrentTextColor()==oldMuted?MUTED:TEXT);}
         if(v instanceof android.view.ViewGroup){android.view.ViewGroup g=(android.view.ViewGroup)v;for(int i=0;i<g.getChildCount();i++)recolor(g.getChildAt(i),oldMuted);}
     }
+    private static int clampSpeedMode(int mode){return Math.max(0,Math.min(SPEED_NAMES.length-1,mode));}
+    private void selectSpeedMode(int mode){
+        if(busy)return;
+        chosenSpeedMode=clampSpeedMode(mode);updateModes();saveSpeed();
+    }
+    private void updateModePill(){
+        if(modePill==null)return;
+        modePill.setText(SPEED_NAMES[chosenSpeedMode]+"  ▾");
+        modePill.setContentDescription("Режим скорости: "+SPEED_NAMES[chosenSpeedMode]+". Выбрать режим");
+        modePill.setTextColor(busy?MUTED:TEXT);
+        modePill.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(lightTheme?0x18000000:0x22ffffff),shape(RAISED,14,BORDER),null));
+    }
+    private void styleModeRow(Button b,int mode){
+        boolean active=mode==chosenSpeedMode;
+        b.setBackground(shape(CARD,10,active?ACCENT:BORDER));b.setTextColor(TEXT);
+        b.setGravity(android.view.Gravity.CENTER_VERTICAL|android.view.Gravity.START);
+        b.setSelected(active);b.setContentDescription(SPEED_NAMES[mode]+(active?", выбран":""));
+    }
     private void updateModes(){
-        if(speedMode==null)return;for(int i=0;i<3;i++){Button b=modeButtons[i];if(b==null)continue;boolean selectedMode=i==speedMode.getSelectedItemPosition();b.setBackground(shape(CARD,10,selectedMode?ACCENT:BORDER));b.setTextColor(TEXT);b.setGravity(android.view.Gravity.CENTER_VERTICAL|android.view.Gravity.START);}
+        updateModePill();
+        for(int i=0;i<3;i++){Button b=modeButtons[i];if(b!=null)styleModeRow(b,i);}
+    }
+    private void showSpeedPopup(){
+        if(busy)return;
+        if(speedPopup!=null&&speedPopup.isShowing()){speedPopup.dismiss();return;}
+        LinearLayout panel=column();panel.setBackground(shape(CARD,12,BORDER));panel.setPadding(dp(8),dp(8),dp(8),dp(8));
+        final PopupWindow popup=new PopupWindow(panel,Math.min(dp(248),getResources().getDisplayMetrics().widthPixels-dp(32)),-2,true);
+        popup.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        popup.setOutsideTouchable(true);popup.setElevation(dp(8));
+        for(int i=0;i<SPEED_NAMES.length;i++){
+            final int mode=i;Button b=new Button(this);b.setText(SPEED_NAMES[i]);styleButton(b,false);styleModeRow(b,i);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(3),0,dp(3));panel.addView(b,lp);
+            b.setOnClickListener(v->{selectSpeedMode(mode);popup.dismiss();});
+        }
+        speedPopup=popup;popup.setOnDismissListener(()->{if(speedPopup==popup)speedPopup=null;});
+        popup.showAsDropDown(modePill,0,dp(6),android.view.Gravity.END);
     }
     private void updateCard(){
         if(transferCard==null)return;boolean show=transferring||finishedCard;
@@ -561,5 +596,5 @@ public class MainActivity extends Activity {
         }
         runOnUiThread(()->{busy=false;status.setText(request==LOAD_QR?"QR прочитан. Приглашение импортировано.":request==SAVE_QR?"QR сохранён":request==PICK_AVATAR?"Аватар сохранён":request==EXPORT_FILE?"Экспорт проверен; внутренняя копия удалена":"Готово");refresh();if(page==1)showContacts();if(page==2)showStorage();});
     }catch(Exception e){runOnUiThread(()->{busy=false;status.setText("Ошибка: "+e);refresh();});}});}
-    @Override protected void onDestroy(){handler.removeCallbacksAndMessages(null);nativeCancel();worker.shutdown();super.onDestroy();}
+    @Override protected void onDestroy(){if(speedPopup!=null)speedPopup.dismiss();handler.removeCallbacksAndMessages(null);nativeCancel();worker.shutdown();super.onDestroy();}
 }

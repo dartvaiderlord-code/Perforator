@@ -196,3 +196,57 @@ mod theme_tests{
         }
     }
 }
+
+// A single measured hit target: unlike a nested right-to-left layout, the
+// label, indicator and chevron have explicit, non-overlapping positions.
+const MODE_PILL_HEIGHT:f32=32.0;
+const MODE_PILL_CHROME:f32=55.0;
+pub fn mode_picker(ui:&mut egui::Ui,current:SpeedMode,enabled:bool)->Option<SpeedMode>{
+    let font=egui::FontId::proportional(14.0);
+    let color=if enabled{text_color()}else{muted()};
+    let galley=ui.painter().layout_no_wrap(mode_name(current).to_owned(),font,color);
+    let (rect,response)=ui.allocate_exact_size(Vec2::new(galley.size().x.ceil()+MODE_PILL_CHROME,MODE_PILL_HEIGHT),egui::Sense::click());
+    let p=ui.painter();
+    p.rect_filled(rect,12,if enabled&&response.hovered(){raised()}else{card_color()});
+    p.rect_stroke(rect,12,Stroke::new(1.0,border()),egui::StrokeKind::Inside);
+    p.circle_filled(Pos2::new(rect.left()+13.0,rect.center().y),3.5,if enabled{GREEN}else{muted()});
+    let y=rect.center().y-galley.size().y/2.0;
+    p.galley(Pos2::new(rect.left()+25.0,y),galley,color);
+    let c=Pos2::new(rect.right()-13.0,rect.center().y);
+    p.add(egui::Shape::line(vec![c+Vec2::new(-4.0,-2.0),c+Vec2::new(0.0,2.0),c+Vec2::new(4.0,-2.0)],Stroke::new(1.4,muted())));
+    let id=ui.make_persistent_id("header_mode_picker");
+    if !enabled{
+        if ui.memory(|m|m.is_popup_open(id)){ui.memory_mut(|m|m.close_popup());}
+        response.on_hover_text("Режим можно изменить перед следующей передачей");
+        return None;
+    }
+    if response.clicked(){ui.memory_mut(|m|m.toggle_popup(id));}
+    let mut choice=None;
+    egui::popup::popup_below_widget(ui,id,&response,egui::popup::PopupCloseBehavior::CloseOnClickOutside,|ui|{
+        ui.set_min_width(236.0);
+        ui.vertical(|ui|{
+            for mode in [SpeedMode::Stable,SpeedMode::Auto,SpeedMode::Fast]{
+                if speed_row(ui,mode,mode==current).clicked(){choice=Some(mode);ui.memory_mut(|m|m.close_popup());}
+            }
+        });
+    });
+    choice
+}
+#[cfg(test)]
+mod mode_picker_tests{
+    use super::*;
+    #[test]fn pill_reserves_space_for_all_labels(){
+        let ctx=egui::Context::default();
+        let _=ctx.run(egui::RawInput::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                for mode in [SpeedMode::Stable,SpeedMode::Auto,SpeedMode::Fast]{
+                    let label=ui.painter().layout_no_wrap(mode_name(mode).to_owned(),egui::FontId::proportional(14.0),text_color());
+                    let width=label.size().x.ceil()+MODE_PILL_CHROME;
+                    assert!(25.0+label.size().x+8.0<=width-17.0);
+                    assert!(label.size().y+8.0<=MODE_PILL_HEIGHT);
+                    assert!(mode_picker(ui,mode,true).is_none());
+                }
+            });
+        });
+    }
+}
