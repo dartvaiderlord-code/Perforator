@@ -125,12 +125,14 @@ public class MainActivity extends Activity {
         ipv6=new CheckBox(this);ipv6.setText("Только IPv6");root.addView(ipv6);openRouter=new CheckBox(this);openRouter.setText("Разрешить открытие порта на роутере");root.addView(openRouter);
         label("UDP-порт");port=edit("Порт","0",false);port.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         label("Дополнительные IP:порт");manual=edit("[IPv6]:порт или IPv4:порт","",false);
-        label("STUN-серверы");stun=edit("host:port, host:port","",false);predict=new CheckBox(this);predict.setText("Прогноз портов по STUN");root.addView(predict);root=main;
+        label("STUN-серверы (пусто — автоматически)");stun=edit("По умолчанию: Google, SIPNET, Fitauto","",false);predict=new CheckBox(this);predict.setText("Прогноз портов по STUN");root.addView(predict);root=main;
         Button logButton=button("Диагностика и журнал",this::showLog);settingsSpacing(logButton);
         root=pageCard(setupPanel);connectionButton=button("Новое подключение",this::showConnection);
-        LinearLayout form=root;connectionPanel=column();connectionPanel.setPadding(0,0,0,dp(4));root=connectionPanel;connectionStatus=label("Создайте своё приглашение");connectionStatus.setTextColor(MUTED);
+        LinearLayout form=root;connectionPanel=column();connectionPanel.setPadding(0,0,0,dp(4));root=connectionPanel;connectionStatus=label("Создайте своё приглашение");
+        label("Моё приглашение");connectionStatus.setTextColor(MUTED);
         create=button("Создать приглашение",this::prepare);showQr=button("Показать QR",this::displayQr);saveQr=button("Сохранить QR (PNG)",()->document(Intent.ACTION_CREATE_DOCUMENT,SAVE_QR,"connection-qr.png"));save=button("Сохранить .pfor",()->document(Intent.ACTION_CREATE_DOCUMENT,SAVE_CONFIG,"connection.pfor"));copy=button("Копировать приглашение",()->{((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Perforator invitation",own));status.setText("Скопировано. Не публикуйте ключ сеанса.");});label("Приглашение содержит секрет. Передавайте только доверенному участнику.");
-        scanQr=button("Сканировать QR камерой",this::scanQr);loadQr=button("Прочитать QR с картинки",()->document(Intent.ACTION_OPEN_DOCUMENT,LOAD_QR,null));load=button("Открыть приглашение .pfor",()->document(Intent.ACTION_OPEN_DOCUMENT,LOAD_CONFIG,null));peer=edit("Вставьте приглашение","",true);peer.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int a,int b,int c){}public void afterTextChanged(android.text.Editable s){if(start!=null)refresh();}});root=form;
+        label("Приглашение абонента");
+        scanQr=button("Сканировать QR камерой",this::scanQr);loadQr=button("Прочитать QR с картинки",()->document(Intent.ACTION_OPEN_DOCUMENT,LOAD_QR,null));load=button("Открыть приглашение .pfor",()->document(Intent.ACTION_OPEN_DOCUMENT,LOAD_CONFIG,null));peer=edit("Вставьте приглашение или откройте QR / .pfor","",true);peer.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int a,int b,int c){}public void afterTextChanged(android.text.Editable s){if(start!=null)refresh();}});root=form;
         pick=button("Выбрать файл",()->document(Intent.ACTION_OPEN_DOCUMENT,PICK_FILE,null));fileLabel=label("Файл не выбран");scheduled=edit("ГГГГ-ММ-ДД ЧЧ:ММ","",false);scheduled.setVisibility(View.GONE);Button schedule=button("Запланировать передачу (UTC)",()->scheduled.setVisibility(scheduled.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));start=button("Подключиться",this::transfer);styleButton(start,true);export=button("Сохранить полученный файл в выбранную папку",()->{if(received!=null)document(Intent.ACTION_CREATE_DOCUMENT,EXPORT_FILE,received.getName());});
         LinearLayout content=root;
         transferCard=pageCard(pages[0]);root=transferCard;
@@ -278,7 +280,7 @@ public class MainActivity extends Activity {
         }catch(Exception e){status.setText("Контакты: "+e.getMessage());}
     }
     private void askNick(){
-        EditText name=new EditText(this);name.setHint("Ник");name.setText(contactNick);name.setSingleLine(true);name.setTextColor(TEXT);name.setHintTextColor(MUTED);name.setBackground(shape(BG,8,BORDER));name.setPadding(dp(12),dp(10),dp(12),dp(10));brandedDialog("Сохранить контакт","Второй участник также должен сохранить свои приглашения.",name,"Отмена",null,"Сохранить",d->{if(name.getText().toString().trim().isEmpty()){name.setError("Введите ник");return;}d.dismiss();saveContact(name.getText().toString());});
+        EditText name=new EditText(this);name.setHint("Имя контакта, например Братишка");name.setText(contactNick);name.setSingleLine(true);name.setTextColor(TEXT);name.setHintTextColor(MUTED);name.setBackground(shape(BG,8,BORDER));name.setPadding(dp(12),dp(10),dp(12),dp(10));brandedDialog("Сохранить контакт","Второй участник также должен сохранить свои приглашения.",name,"Отмена",null,"Сохранить",d->{if(name.getText().toString().trim().isEmpty()){name.setError("Введите ник");return;}d.dismiss();saveContact(name.getText().toString());});
     }
     private void saveContact(String nick){
         try{
@@ -372,7 +374,7 @@ public class MainActivity extends Activity {
     }
     private void showConnection(){
         if(connectionDialog!=null&&connectionDialog.isShowing())return;
-        connectionDialog=brandedDialog("Новое подключение",null,connectionPanel,"Добавить контакт",d->{
+        connectionDialog=brandedDialog("Новое подключение","1. Создайте своё приглашение. 2. Обменяйтесь приглашениями. 3. При необходимости сохраните пару как контакт.",connectionPanel,"Сохранить как контакт",d->{
             if(busy)return;
             if(own.isEmpty()||peer.getText().toString().trim().isEmpty()){connectionStatus.setText("Нужны оба приглашения");return;}
             d.dismiss();askNick();

@@ -120,3 +120,7 @@ GitHub Actions собирает обе платформы и запускает 
 - Windows: компактная кнопка режима высотой 32 логических пикселя, измеренная ширина текста, отдельные индикатор и стрелка. Выпадающее меню с тремя режимами.
 - Android: убран скрытый Spinner выбора режима; единое значение используется в настройках, верхней кнопке, сохранении, контактах и JNI. Быстрый выбор из верхней панели, синхронное обновление надписи и выбранной строки.
 - Переключение доступно до начала передачи и сохраняется локально; во время активного сеанса заблокировано. Сетевое ядро не менялось.
+
+## 1.0.3 — STUN defaults and connection flow
+- Empty STUN field uses four built-in UDP endpoints: Google (stun.l.google.com:19302, stun1.l.google.com:19302) plus Russian SIPNET (stun.sipnet.ru:3478) and Fitauto (stun.fitauto.ru:3478). A non-empty user list overrides defaults. Up to four endpoints are queried. Availability may vary; STUN does not guarantee traversal through symmetric NAT/CGNAT.
+- Connection dialogs on Windows and Android separate "My invitation" and "Peer invitation", with a clear save-as-contact action. Empty STUN settings mean automatic defaults.

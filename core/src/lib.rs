@@ -26,6 +26,7 @@ const BUF: usize = 512 * 1024;
 const DATA_STALL: Duration = Duration::from_secs(90);
 const CONNECTION_IDLE: Duration = Duration::from_secs(120);
 const PAUSE_CODE:u32=0x5046;
+pub const DEFAULT_STUN_SERVERS:&str="stun.l.google.com:19302, stun1.l.google.com:19302, stun.sipnet.ru:3478, stun.fitauto.ru:3478";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
 pub enum Role { Send, Receive }
@@ -69,8 +70,9 @@ impl Session {
         if let Ok(interfaces)=if_addrs::get_if_addrs() {
             for i in interfaces { let a=SocketAddr::new(i.ip(),port); if mode.supports(a) && valid_addr(a) && !a.ip().is_loopback() && !local.contains(&a) { local.push(a); } }
         }
-        // Only resolve explicitly configured STUN endpoints. No built-in network dependency.
-        for value in stun.split(|c:char| c==',' || c==';' || c.is_whitespace()).filter(|s|!s.is_empty()).take(3) {
+        // Empty means built-in defaults; non-empty is an explicit override.
+        let stun_config=if stun.trim().is_empty(){DEFAULT_STUN_SERVERS}else{stun};
+        for value in stun_config.split(|c:char| c==',' || c==';' || c.is_whitespace()).filter(|s|!s.is_empty()).take(4) {
             match value.to_socket_addrs() {
                 Ok(addrs)=> {
                     let addrs:Vec<_>=addrs.filter(|a| mode.supports(*a)&&valid_addr(*a)).take(2).collect();
@@ -103,7 +105,7 @@ impl Session {
             notes.push(format!("Экспериментальный прогноз: {added} дополнительных адресов (не гарантирует соединение)"));
         }
         ensure!(!candidates.is_empty(),"Не найден подходящий IP. Укажите адрес вручную.");
-        let mut diagnosis=diagnose(mode,&local,&observations,&notes,stun.trim().is_empty());
+        let mut diagnosis=diagnose(mode,&local,&observations,&notes,stun_config.trim().is_empty());
         if !router_note.is_empty(){diagnosis.push('\n');diagnosis.push_str(&router_note);}
         let lease=MappingLease::start(&socket,mode,&servers)?;
         // Both sides have a certificate so a saved contact can reverse direction.
@@ -414,5 +416,17 @@ mod pause_tests{
         let release=std::thread::spawn(move||{for _ in 0..200{if watch.load(Ordering::Acquire){std::thread::sleep(Duration::from_secs(2));pause.store(false,Ordering::Release);return;}std::thread::sleep(Duration::from_millis(100));}pause.store(false,Ordering::Release);});
         a.run(&bj,&source,Arc::new(AtomicBool::new(false)),&|_|{}).unwrap();release.join().unwrap();
         assert!(saw.load(Ordering::Acquire));assert_eq!(std::fs::read(receiver.join().unwrap().unwrap()).unwrap(),bytes);
+    }
+}
+
+#[cfg(test)]
+mod default_stun_tests{
+    use super::*;
+    #[test]fn builtins_include_global_and_russian_providers(){
+        let list:Vec<_>=DEFAULT_STUN_SERVERS.split(',').map(str::trim).collect();
+        assert_eq!(list.len(),4);
+        assert!(list.iter().any(|s|s.contains("sipnet.ru")));
+        assert!(list.iter().any(|s|s.contains("fitauto.ru")));
+        assert!(list.iter().any(|s|s.contains("google.com")));
     }
 }

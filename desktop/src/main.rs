@@ -114,11 +114,11 @@ impl App{
         if !self.book_open{return;}
         let mut open=self.book_open;let mut save=false;let mut go=false;
         egui::Window::new("Добавить контакт").open(&mut open).collapsible(false).resizable(false).show(ctx,|ui|{
-            ui.label("Ник");ui_style::edit(ui,&mut self.nick,false,"",0.0);
+            ui.label("Имя контакта");ui_style::edit(ui,&mut self.nick,false,"Например, Братишка",0.0);
             if self.session.is_some()&&!self.peer.trim().is_empty(){
                 if primary(ui,"Сохранить контакт").clicked(){save=true;}
             }else{
-                ui.label("Создайте и обменяйте приглашения перед сохранением.");
+                ui.label("Сначала создайте своё приглашение и вставьте приглашение абонента.");
                 if primary(ui,"Новое подключение").clicked(){go=true;}
             }
         });
@@ -132,6 +132,8 @@ impl App{
         egui::Window::new("Новое подключение").open(&mut open).collapsible(false).default_width(510.0).show(ctx,|ui|{
         egui::ScrollArea::vertical().max_height(480.0).show(ui,|ui|{
         ui.add_enabled_ui(!self.busy,|ui|{
+            ui_style::heading(ui,"Моё приглашение");
+            ui_style::secondary(ui,"Создайте его и передайте абоненту через QR, файл или буфер обмена.");
             if ui.button(if self.session.is_some(){"Создать новое приглашение"}else{"Создать приглашение"}).clicked(){match self.port.parse::<u16>(){Ok(port)=>{let speed=match self.settings(){Ok(v)=>v,Err(e)=>{self.status=e.to_string();return;}};self.session=None;self.active_contact=None;self.own.clear();self.progress=None;self.qr_texture=None;self.qr_visible=false;self.busy=true;let tx=self.tx.clone();let(role,v6,m,s,router,predict)=(self.role,self.ipv6,self.manual.clone(),self.stun.clone(),self.open_router,self.predict);std::thread::spawn(move||{let r=Session::create_with_options(role,v6,port,&m,&s,router,predict).and_then(|mut v|{v.set_speed(speed)?;let c=v.configuration()?;Ok((v,c))}).map_err(|e|format!("Ошибка: {e:#}"));let _=tx.send(Event::Prepared(r));});},Err(_)=>self.status="Неверный порт".into()}}
             if !self.own.is_empty(){ui.horizontal_wrapped(|ui|{
                 if ui.button("Показать QR").clicked(){
@@ -146,7 +148,8 @@ impl App{
                     }
                 }
                 if ui.button("Сохранить .pfor").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("connection.pfor").save_file(){if let Err(e)=std::fs::write(p,&self.own){self.status=e.to_string();}}}if ui.button("Копировать").clicked(){ctx.copy_text(self.own.clone());}});ui.label("Не публикуйте приглашение: оно содержит ключ сеанса.");}
-            ui.separator();ui.label("Приглашение абонента");
+            ui.add_space(14.0);ui.separator();ui_style::heading(ui,"Приглашение абонента");
+            ui_style::secondary(ui,"Вставьте полученный код или импортируйте QR / файл .pfor.");
             ui.horizontal_wrapped(|ui|{
                 if ui.button("Прочитать QR из изображения").clicked(){
                     if let Some(path)=rfd::FileDialog::new().add_filter("Изображение",&["png","jpg","jpeg","webp","bmp"]).pick_file(){
@@ -170,7 +173,8 @@ impl App{
             if ui.button("Открыть .pfor").clicked(){if let Some(p)=rfd::FileDialog::new().pick_file(){match std::fs::metadata(&p).and_then(|m|if m.len()<=16384 {std::fs::read_to_string(p)}else{Err(std::io::Error::other("Файл слишком большой"))}){Ok(v)=>self.peer=v,Err(e)=>self.status=e.to_string()}}}egui::ScrollArea::vertical().id_salt("peer_json").max_height(90.0).show(ui,|ui|{ui_style::edit(ui,&mut self.peer,true,"Вставьте приглашение",0.0);});
 
             if self.session.is_some()&&!self.peer.trim().is_empty(){
-                ui.horizontal_wrapped(|ui|{if primary(ui,"Готово").clicked(){done=true;}if ui.button("Добавить контакт").clicked(){done=true;self.book_open=true;}});
+                ui.add_space(12.0);ui.colored_label(ui_style::GREEN,"Оба приглашения готовы");
+                ui.horizontal_wrapped(|ui|{if primary(ui,"Готово").clicked(){done=true;}if ui.button("Сохранить как контакт").clicked(){done=true;self.book_open=true;}});
             }
         });
         });
@@ -223,7 +227,7 @@ impl App{
                 });
                 ui.label("UDP-порт");ui_style::edit(ui,&mut self.port,false,"",0.0);
                 ui.label("Дополнительные IP:порт");ui_style::edit(ui,&mut self.manual,false,"",0.0);
-                ui.label("STUN-серверы");ui_style::edit(ui,&mut self.stun,false,"",0.0);
+                ui.label("STUN-серверы (пусто — автоматически)");ui_style::edit(ui,&mut self.stun,false,"Google + SIPNET + Fitauto",0.0);
                 ui.checkbox(&mut self.open_router,"Разрешить открытие порта на роутере");
                 ui.checkbox(&mut self.predict,"Прогноз портов по STUN");
             });
