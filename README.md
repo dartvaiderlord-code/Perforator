@@ -124,3 +124,6 @@ GitHub Actions собирает обе платформы и запускает 
 ## 1.0.3 — STUN defaults and connection flow
 - Empty STUN field uses four built-in UDP endpoints: Google (stun.l.google.com:19302, stun1.l.google.com:19302) plus Russian SIPNET (stun.sipnet.ru:3478) and Fitauto (stun.fitauto.ru:3478). A non-empty user list overrides defaults. Up to four endpoints are queried. Availability may vary; STUN does not guarantee traversal through symmetric NAT/CGNAT.
 - Connection dialogs on Windows and Android separate "My invitation" and "Peer invitation", with a clear save-as-contact action. Empty STUN settings mean automatic defaults.
+
+### Настройка STUN по умолчанию
+Если поле STUN-серверов оставить пустым, приложение автоматически использует встроенный список Google + SIPNET + Fitauto. Если указать свои адреса, они полностью заменяют список по умолчанию. Для каждого hostname проверяется один адрес DNS, чтобы один провайдер с несколькими DNS-записями не вытеснил российские STUN-точки из списка проверок.

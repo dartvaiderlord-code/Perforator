@@ -27,6 +27,7 @@ const DATA_STALL: Duration = Duration::from_secs(90);
 const CONNECTION_IDLE: Duration = Duration::from_secs(120);
 const PAUSE_CODE:u32=0x5046;
 pub const DEFAULT_STUN_SERVERS:&str="stun.l.google.com:19302, stun1.l.google.com:19302, stun.sipnet.ru:3478, stun.fitauto.ru:3478";
+fn effective_stun_servers(configured:&str)->&str{if configured.trim().is_empty(){DEFAULT_STUN_SERVERS}else{configured}}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
 pub enum Role { Send, Receive }
@@ -71,7 +72,7 @@ impl Session {
             for i in interfaces { let a=SocketAddr::new(i.ip(),port); if mode.supports(a) && valid_addr(a) && !a.ip().is_loopback() && !local.contains(&a) { local.push(a); } }
         }
         // Empty means built-in defaults; non-empty is an explicit override.
-        let stun_config=if stun.trim().is_empty(){DEFAULT_STUN_SERVERS}else{stun};
+        let stun_config=effective_stun_servers(stun);
         for value in stun_config.split(|c:char| c==',' || c==';' || c.is_whitespace()).filter(|s|!s.is_empty()).take(4) {
             match value.to_socket_addrs() {
                 Ok(addrs)=> {
@@ -424,6 +425,9 @@ mod default_stun_tests{
     use super::*;
     #[test]fn builtins_include_global_and_russian_providers(){
         let list:Vec<_>=DEFAULT_STUN_SERVERS.split(',').map(str::trim).collect();
+        assert_eq!(effective_stun_servers(""),DEFAULT_STUN_SERVERS);
+        assert_eq!(effective_stun_servers("  "),DEFAULT_STUN_SERVERS);
+        assert_eq!(effective_stun_servers("stun.custom.test:3478"),"stun.custom.test:3478");
         assert_eq!(list.len(),4);
         assert!(list.iter().any(|s|s.contains("sipnet.ru")));
         assert!(list.iter().any(|s|s.contains("fitauto.ru")));
