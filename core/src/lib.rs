@@ -75,7 +75,7 @@ impl Session {
         for value in stun_config.split(|c:char| c==',' || c==';' || c.is_whitespace()).filter(|s|!s.is_empty()).take(4) {
             match value.to_socket_addrs() {
                 Ok(addrs)=> {
-                    let addrs:Vec<_>=addrs.filter(|a| mode.supports(*a)&&valid_addr(*a)).take(2).collect();
+                    let addrs:Vec<_>=addrs.filter(|a| mode.supports(*a)&&valid_addr(*a)).take(1).collect();
                     if addrs.is_empty(){notes.push(format!("{value}: нет подходящего адреса"));}
                     for a in addrs {
                         if servers.contains(&a) || servers.len()>=4 {continue;}
